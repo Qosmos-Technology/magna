@@ -54,6 +54,7 @@ Options of individual commands:
 | `--history-sampler NAME` | validate, inspect, run | `affine_support` (default) or `exact_marginal`; overrides the options file |
 | `--shots N` | run | Number of draws (default 1) |
 | `--seed N` | run, compare-samplers | Random seed (default 0) |
+| `--workers N` | run | CPU worker processes (positive integer, default 1) |
 | `--progress-every N` | run | Print progress and kappa every N completed draws |
 | `--pilot-shots N` | compare-samplers | Draws per history sampler (at least 2); required |
 | `--max-weight K` | enumerate | Maximum number of faults per pattern; required |

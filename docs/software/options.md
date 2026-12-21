@@ -29,6 +29,8 @@ Add `"max_seconds": 600`, for example, to bound the wall-clock time of a run.
 Integer limits must be nonnegative (`max_plans` and `max_queries` at least one);
 `max_seconds` is a positive number. Unknown option names are rejected.
 A running query is not interrupted, so a run can overshoot `max_seconds` by one query.
+With `workers > 1`, `max_queries` and `max_seconds` are enforced at chunk boundaries and inside each worker;
+concurrent in-flight chunks can overshoot `max_queries` before stopping, and completed prefix draws are retained as `partial_statistics`.
 `max_queries` and `max_seconds` count from the start of each `run` call; when `run` also compiles,
 the count includes that preparation.
 

@@ -24,7 +24,8 @@ result = run(compiled, shots=1000, seed=7)
 | `parse_circuit(text, *, controllers=None, source="<string>", max_instructions=1000000, max_qubits=65536)` | A `CircuitFile` from text; a file that exceeds either budget raises `ResourceLimit` |
 | `load_controllers(path)` | A `ControllerRegistry` from a bindings JSON |
 | `compile_circuit(circuit, *, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None)` | A `CompiledCircuit` with all queries prepared |
-| `run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None, progress_every=None)` | A [result](results.md) dictionary; `circuit` may also be a `CompiledCircuit` |
+| `run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None, progress_every=None, workers=1)` | A [result](results.md) dictionary; `circuit` may also be a `CompiledCircuit`, and `workers > 1` uses CPU worker processes |
+| `ParallelSampler(compiled, *, workers, timeout=None)` | Persistent multi-process CPU sampler (`with` context manager) with `run(shots=1, *, seed=0, offset=0, progress_every=None)` and `close()` |
 | `enumerate_errors(circuit, *, max_weight, task=None, ideal_state=None, recovery=None, controllers=None, options=None, max_patterns=100000, max_branches=4096, max_record_bits=64, include_patterns=False)` | An [enumeration result](enumeration.md) |
 | `compare_samplers(circuit, *, pilot_shots, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None)` | A pilot report with `gamma` and `recommended_sampler` |
 
