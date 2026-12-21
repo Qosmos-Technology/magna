@@ -17,19 +17,23 @@ reweighting, and exact low-weight fault enumeration.
 
 ## Install and run
 
-The commands below assume you are installing magna from a clone with `main` checked out.
-`main` already includes the changes listed under [Unreleased](CHANGELOG.md#unreleased),
+magna needs Python 3.11 or newer and a C++17 compiler, because installation builds a native extension;
+the [installation guide](docs/software/install.md) lists the details.
+The commands below clone the repository and install its `main` branch,
+which already includes the changes listed under [Unreleased](CHANGELOG.md#unreleased),
 such as faster sampling, before they appear in a release. Experimental features may still change.
 To install a tagged release instead, see [Install a released version](docs/software/install.md#install-a-released-version).
 
 ```sh
+git clone https://github.com/Qosmos-Technology/magna.git
+cd magna
 python -m pip install .
 magna run tests/fixtures/basic/t_interference.magna --task tests/fixtures/basic/t_interference.task.json
 python scripts/run_task.py examples/bh2-T --shots 1024 --output bh2.json
 ```
 
-The first command reports the exact acceptance `(2 + sqrt(2)) / 4` of a one-qubit `H T H` circuit.
-The second runs 14-to-2 Bravyi–Haah magic-state distillation and reports the joint
+`magna run` reports the exact acceptance `(2 + sqrt(2)) / 4` of a one-qubit `H T H` circuit.
+The last command runs 14-to-2 Bravyi–Haah magic-state distillation and reports the joint
 infidelity of the two accepted output states against two ideal T states.
 Every directory in `examples/` is a complete task (circuit, target, configuration, decoder code)
 from the accompanying paper that `scripts/run_task.py` runs through the public interface;
