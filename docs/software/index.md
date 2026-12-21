@@ -41,9 +41,11 @@ magna takes a third route.
 It treats the whole circuit, for its fixed input, as one amplitude.
 A global compilation step eliminates every Clifford constraint and every measurement
 record that nothing reads, before any non-Clifford resource is expanded.
-What remains is a small stabilizer decomposition whose size is set by the requested
-output and the non-Clifford structure that survives elimination, not by the circuit's
-qubit count alone.
+What remains is a stabilizer decomposition of the non-Clifford structure that survives elimination.
+For magic-state factories this decomposition stays small, so they run at about the cost of a Clifford circuit;
+the [examples](examples.md) include 308-to-100 Bravyi–Haah distillation.
+The [resource options](options.md) set how large a decomposition a run may prepare
+and show how large each one is.
 
 Consequences for you as a user:
 

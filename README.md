@@ -2,18 +2,25 @@
 
 *Copia magiarum quam simulare possumus **magna** est!*
 
-magna evaluates noisy quantum protocols with non-Clifford gates, measurements,
-Pauli noise and classical feedback, and reports exact or statistically estimated acceptance
-probabilities, logical error rates and target-state fidelities.
-It compiles the whole fixed-input circuit into one amplitude and contracts it globally,
-so the cost is set by the requested output rather than by the number of qubits alone,
-and every per-draw quantity is exact.
+magna simulates noisy magic-state factories (distillation, cultivation, code switching,
+memories with decoders) and reports their acceptance rate, logical error rate and output fidelity.
 
-Protocols are Stim-style circuit files with classical control registers, external decoder calls
-and in-circuit postselection on detectors. A task selects the output qubits and the
-error definition, usually an ideal target state written as a small noiseless circuit.
-Three estimators share one task: physical Monte Carlo sampling, importance sampling with exact
-reweighting, and exact low-weight fault enumeration.
+- **Real non-Clifford gates at Clifford-like cost.** Circuits keep their actual `T`, `CS`, `CCZ`
+  and `CCX` gates, the third level of the Clifford hierarchy, instead of replacing them with Clifford gates.
+  The examples include 308-to-100 Bravyi–Haah distillation and distance-5 cultivation
+  on colour codes and RP² surface codes.
+- **Postselection, feedforward and decoders in the loop.** Postselect on detectors,
+  compute corrections from mid-circuit measurements, including conditional `S` and `Z`,
+  and call a decoder in the middle of the circuit whose decision steers what comes next.
+- **Stim-style circuits, your own decoder.** Circuit files follow Stim's format, with classical
+  control registers and decoder calls added. A decoder is a plain Python function that reads
+  detectors, so existing decoders such as PyMatching plug in with a few lines of wrapper code.
+- **Exact results for every draw.** The acceptance and fidelity of each noise draw are computed exactly,
+  so the only statistical error comes from sampling the noise. Choose physical sampling,
+  importance sampling for rare errors, or exact enumeration of low-weight faults.
+
+A task selects the output qubits and the error definition,
+usually an ideal target state written as a small noiseless circuit.
 
 ## Install and run
 
