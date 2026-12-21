@@ -17,6 +17,11 @@ reweighting, and exact low-weight fault enumeration.
 
 ## Install and run
 
+The commands below assume you are installing magna from a clone with `main` checked out.
+`main` already includes the changes listed under [Unreleased](CHANGELOG.md#unreleased),
+such as faster sampling, before they appear in a release. Experimental features may still change.
+To install a tagged release instead, see [Install a released version](docs/software/install.md#install-a-released-version).
+
 ```sh
 python -m pip install .
 magna run tests/fixtures/basic/t_interference.magna --task tests/fixtures/basic/t_interference.task.json
@@ -81,6 +86,8 @@ Yifei Wang and Yingfei Gu, *Magna: simulating magic state factories as cheaply a
 ```
 
 To make your results reproducible, also state the magna version you used (`magna --version`).
+If you installed from `main`, give the commit as well (`git rev-parse HEAD` in your clone at installation time),
+because the version number stays at the last release until the next one is published.
 
 ## Papers using magna
 
