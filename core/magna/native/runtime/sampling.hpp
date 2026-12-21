@@ -14,7 +14,8 @@ inline Scalar file_integer_scalar(const Integer& value) {
     return s;
 }
 
-inline bool file_exact_bernoulli(const Scalar& numerator, const Scalar& denominator, std::mt19937_64& rng) {
+template <class Rng>
+inline bool file_exact_bernoulli(const Scalar& numerator, const Scalar& denominator, Rng& rng) {
     const Scalar minus_one(-1);
     if(real_sign(denominator) <= 0 || real_sign(numerator) < 0 || real_sign(denominator + numerator * minus_one) < 0)
         throw std::invalid_argument("invalid exact Bernoulli probability");
@@ -34,11 +35,11 @@ inline bool file_exact_bernoulli(const Scalar& numerator, const Scalar& denomina
     }
 }
 
-inline Bits sample_boundary(const std::vector<std::pair<Scalar, Ket>>& terms, size_t width, uint64_t seed,
+template <class Rng>
+inline Bits sample_boundary_with(const std::vector<std::pair<Scalar, Ket>>& terms, size_t width, Rng& rng,
         Scalar* selected_mass = nullptr) {
     Bits word;
     Workspace ws;
-    std::mt19937_64 rng(seed);
     Scalar total = boundary_sum(terms, {}, {}, ws);
     if(real_sign(total) <= 0) throw std::invalid_argument("cannot sample zero or negative marginal");
     // Most retained decoder information is an affine mixture. Recognizing
@@ -93,6 +94,11 @@ inline Bits sample_boundary(const std::vector<std::pair<Scalar, Ket>>& terms, si
     }
     return word;
 }
+inline Bits sample_boundary(const std::vector<std::pair<Scalar, Ket>>& terms, size_t width, uint64_t seed,
+        Scalar* selected_mass = nullptr) {
+    std::mt19937_64 rng(seed);
+    return sample_boundary_with(terms, width, rng, selected_mass);
+}
 struct FileOnlineMoment {
     size_t count = 0;
     long double mean = 0, m2 = 0;
@@ -101,6 +107,18 @@ struct FileOnlineMoment {
         auto delta = value - mean;
         mean += delta / count;
         m2 += delta * (value - mean);
+    }
+    void merge(const FileOnlineMoment& other) {
+        if(!other.count) return;
+        if(!count) {
+            *this = other;
+            return;
+        }
+        auto total = count + other.count;
+        auto delta = other.mean - mean;
+        mean += delta * (static_cast<long double>(other.count) / total);
+        m2 += other.m2 + delta * delta * (static_cast<long double>(count) * other.count / total);
+        count = total;
     }
     long double standard_error() const { return std::sqrt(std::max(0.L, m2) / (count * (long double)(count - 1))); }
 };
@@ -133,6 +151,25 @@ struct FileStatistics {
             cross += (row.acceptance - old_a) * (row.error - error.mean);
         }
         for(size_t k = 0; k < moments.size(); k++) moments[k].add(row.moments[k]);
+    }
+    void merge(const FileStatistics& other) {
+        if(!other.acceptance.count) return;
+        if(!acceptance.count) {
+            *this = other;
+            return;
+        }
+        if(other.has_error != has_error) throw std::invalid_argument("inconsistent error metric presence");
+        if(other.moments.size() != moments.size()) throw std::invalid_argument("inconsistent moment dimensions");
+        auto n1 = static_cast<long double>(acceptance.count);
+        auto n2 = static_cast<long double>(other.acceptance.count);
+        auto da = other.acceptance.mean - acceptance.mean;
+        auto de = other.error.mean - error.mean;
+        acceptance.merge(other.acceptance);
+        if(has_error) {
+            error.merge(other.error);
+            cross += other.cross + da * de * (n1 * n2 / (n1 + n2));
+        }
+        for(size_t k = 0; k < moments.size(); k++) moments[k].merge(other.moments[k]);
     }
     bool has_ratio() const { return has_error && acceptance.mean != 0; }
     long double ratio() const { return has_ratio() ? error.mean / acceptance.mean : 0; }
@@ -180,6 +217,29 @@ struct WeightAccumulator {
         sum += x;
         squares += x * x;
         count++;
+    }
+    void merge(WeightAccumulator other) {
+        if(!other.count) return;
+        if(!count) {
+            *this = other;
+            return;
+        }
+        std::optional<int64_t> next_top = top;
+        if(other.top && (!next_top || *other.top > *next_top)) next_top = other.top;
+        if(next_top) {
+            if(top && *top != *next_top) {
+                sum = rescale(sum, *top - *next_top);
+                squares = rescale(squares, 2 * (*top - *next_top));
+            }
+            if(other.top && *other.top != *next_top) {
+                other.sum = rescale(other.sum, *other.top - *next_top);
+                other.squares = rescale(other.squares, 2 * (*other.top - *next_top));
+            }
+        }
+        top = next_top;
+        sum += other.sum;
+        squares += other.squares;
+        count += other.count;
     }
     WeightStatistics summary() const {
         int exponent = 0;

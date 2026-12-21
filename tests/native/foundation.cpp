@@ -15,6 +15,7 @@
 #include "runtime/causal.hpp"
 #include "compile/file_program.hpp"
 #include "runtime/file_execution.hpp"
+#include "runtime/file_batch.hpp"
 #include "runtime/history_efficiency.hpp"
 #include "runtime/file_enumeration.hpp"
 #include "compile/instrument.hpp"
@@ -1925,6 +1926,68 @@ int main() {
                                     (std::abs(sums[word]) > 1e-8),
                             "quadratic radical nonzero support");
             }
+    }
+    // Counter-based Philox stream isolation, FileBatch merge exactness (QR & scaled),
+    // and lossless binary serialization.
+    {
+        Philox a0(17, 20261008, 0), a1(17, 20261008, 0), b0(17, 20261008, 1), c0(18, 20261008, 0);
+        for(int k = 0; k < 8; k++) {
+            auto v0 = a0(), v1 = a1(), s1 = b0(), n0 = c0();
+            require(v0 == v1, "Philox reproduces identical words for identical coordinates");
+            require(v0 != s1 && v0 != n0, "Philox separates streams and draw indices");
+        }
+        auto make_batch_sample = [](double a_m, int64_t a_e, double e_m, int64_t e_e, double m_m, int64_t m_e,
+                                         double w_m, int64_t w_e, std::vector<int> rec) {
+            HistoryResult r;
+            r.samples = std::move(rec);
+            return std::make_tuple(
+                    std::vector<std::optional<ScientificValue>>{
+                            ScientificValue{a_m, a_e}, ScientificValue{e_m, e_e}, ScientificValue{m_m, m_e}},
+                    ScientificValue{w_m, w_e}, r.samples);
+        };
+        auto add_raw = [](FileBatch& b, const std::vector<std::optional<ScientificValue>>& row, ScientificValue w,
+                               const std::vector<int>& rec) {
+            b.values.add(row);
+            b.weights.add(w);
+            b.efficiency.add(*row[0], row[1], w, w);
+            if(!rec.empty()) b.records.push_back(rec);
+        };
+        FileBatch single_qr(true), left_qr(true), right_qr(true);
+        std::mt19937_64 rng(20261221);
+        for(size_t j = 0; j < 60; j++) {
+            double a = 0.5 + 0.4 * (double(rng() % 1000) / 1000.0);
+            double e = a * 0.25; // exact ratio 0.25 -> conditional_error SE must stay zero without cancellation
+            double m = 0.5 + 0.3 * (double(rng() % 1000) / 1000.0);
+            double w = 0.5 + 0.45 * (double(rng() % 1000) / 1000.0);
+            int64_t exp = j < 30 ? -900 : -895;
+            auto [row, weight, rec] = make_batch_sample(a, exp, e, exp - 2, m, -1, w, j < 30 ? -10 : -8, {int(j & 1)});
+            add_raw(single_qr, row, weight, rec);
+            add_raw(j < 25 ? left_qr : right_qr, row, weight, rec);
+        }
+        auto blob_l = left_qr.serialize();
+        auto blob_r = right_qr.serialize();
+        FileBatch merged(true);
+        merged.merge(FileBatch::deserialize(blob_l.data(), blob_l.size()));
+        merged.merge(FileBatch::deserialize(blob_r.data(), blob_r.size()));
+        auto s_ref = single_qr.values.summary(), s_mrg = merged.values.summary();
+        require(s_ref.count == s_mrg.count && merged.records == single_qr.records, "merged batch count and records match");
+        require(s_mrg.estimates[2].ordinary && std::abs(*s_mrg.estimates[2].ordinary - 0.0625) < 1e-14,
+                "merged QR ratio matches exact value across extreme exponents");
+        require(s_mrg.standard_errors[2].ordinary && std::abs(*s_mrg.standard_errors[2].ordinary) < 1e-14,
+                "merged QR ratio error avoids catastrophic cancellation");
+        auto w_ref = single_qr.weights.summary(), w_mrg = merged.weights.summary();
+        require(std::abs(w_ref.ess - w_mrg.ess) < 1e-11 && w_ref.exponent == w_mrg.exponent &&
+                        std::abs(w_ref.mantissa - w_mrg.mantissa) < 1e-12,
+                "merged WeightAccumulator matches single-pass weights");
+        auto e_ref = single_qr.efficiency.summary(), e_mrg = merged.efficiency.summary();
+        require(std::string(e_ref.status) == std::string(e_mrg.status) &&
+                        std::abs(e_ref.ess->first - e_mrg.ess->first) < 1e-12,
+                "merged HistoryEfficiency matches single-pass diagnostics");
+        bool bad_rejected = false;
+        try {
+            (void)FileBatch::deserialize("bad", 3);
+        } catch(const std::invalid_argument&) { bad_rejected = true; }
+        require(bad_rejected, "truncated FileBatch state is rejected");
     }
     std::cout << "native foundation checks passed\n";
 }

@@ -53,11 +53,11 @@ struct FileNoiseCategory {
                     remaining.d == p.d ? FileFraction(remaining.n - p.n, p.d) : file_fraction_subtract(remaining, p);
         }
     }
-    int64_t draw(std::mt19937_64& rng) const {
+    template <class Rng> int64_t draw(Rng& rng) const {
         if(!occurrence.draw(rng)) return -1;
         return draw_present(rng);
     }
-    int64_t draw_present(std::mt19937_64& rng) const {
+    template <class Rng> int64_t draw_present(Rng& rng) const {
         if(uniform) return int64_t(nonzero[uniform_index(nonzero.size(), rng)]);
         for(size_t i = 0; i < conditional.size(); i++)
             if(conditional[i].draw(rng)) return int64_t(nonzero[i]);
@@ -279,9 +279,10 @@ struct FileNoiseDraw {
     FileFraction weight{Integer(1)};
     std::optional<std::pair<double, int64_t>> scientific_weight;
 };
-inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool sparse, bool skip_conditional = false) {
+template <class Rng>
+inline FileNoiseDraw draw_noise_with(
+        const FileNoisePlan& plan, Rng& rng, bool sparse, bool skip_conditional = false) {
     if(sparse && !plan.has_actions) throw std::invalid_argument("noise action table required");
-    std::mt19937_64 rng(seed);
     FileNoiseDraw out;
     if(!sparse) out.selected.assign(plan.categories.size(), -1);
     auto counts = plan.absent_counts[skip_conditional];
@@ -339,6 +340,10 @@ inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool s
     if(plan.factor_powers.empty()) out.scientific_weight = std::pair<double, int64_t>{0.5, 1};
     else if(!plan.count_scientific.empty()) out.scientific_weight = plan.count_scientific[present[0]];
     return out;
+}
+inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool sparse, bool skip_conditional = false) {
+    std::mt19937_64 rng(seed);
+    return draw_noise_with(plan, rng, sparse, skip_conditional);
 }
 
 } // namespace magic_native
