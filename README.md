@@ -15,12 +15,10 @@ memories with decoders) and reports their acceptance rate, logical error rate an
 - **Stim-style circuits, your own decoder.** Circuit files follow Stim's format, with classical
   control registers and decoder calls added. A decoder is a plain Python function that reads
   detectors, so existing decoders such as PyMatching plug in with a few lines of wrapper code.
-- **Exact results for every draw.** The acceptance and fidelity of each noise draw are computed exactly,
-  so the only statistical error comes from sampling the noise. Choose physical sampling,
+- **Exact results for every draw.** For each set of faults drawn from the error model,
+  the acceptance and fidelity are computed exactly, so the only statistical error
+  comes from sampling the faults. Choose physical sampling,
   importance sampling for rare errors, or exact enumeration of low-weight faults.
-
-A task selects the output qubits and the error definition,
-usually an ideal target state written as a small noiseless circuit.
 
 ## Install and run
 
