@@ -56,10 +56,14 @@ adds every assignment with its integrated response.
 
 ## Limits
 
-`max_patterns` bounds the number of assignments and `max_branches` the number of decoder histories.
-The Python option `max_record_bits` (default 64) limits the width of a request for which
-the enumerator must explore alternative measurement records.
-When the sampling network has already determined a unique input, the decoder receives it
-directly, regardless of its width.
+`max_patterns` bounds the number of assignments and `max_branches` the number of decoder histories
+of each assignment.
+For each assignment, the sampling network (see "General workflow" in
+[the magna paper](https://arxiv.org/abs/2610.22315)) shows which bits of a decoder input are still random.
+If none are, the decoder is called once with that input, however many bits it has,
+and the call adds no decoder history.
+Otherwise the input may have at most `max_record_bits` bits (default 64),
+and each of its possible values is a separate history.
+Only `enumerate_errors` takes `max_record_bits`; `magna enumerate` uses the default.
 Hitting a limit returns `status: "failed"` with a diagnostic and, where available,
 explicitly labelled `partial_totals`. Invalid configuration raises an exception.

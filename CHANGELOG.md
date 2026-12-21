@@ -16,7 +16,8 @@ Notable changes to magna, newest first.
 
 ### Changed
 
-- Exact enumeration is faster and uses less memory, especially when many sites share the same noise model.
+- Exact enumeration is faster and uses less memory, most of all in large circuits
+  whose noise channels share a few error rates.
 - Python decoder functions are called with less overhead, so sampling with a fast decoder is faster.
 - Each draw repeats less of the work fixed by the circuit, so sampling is faster,
   most of all when decoders read many measurement records.
@@ -24,7 +25,8 @@ Notable changes to magna, newest first.
 
 ### Fixed
 
-- Exact enumeration now passes known inputs to a decoder even when they exceed `max_record_bits`.
+- Exact enumeration no longer fails when a decoder reads more than `max_record_bits` bits
+  that the enumerated faults fully determine.
 - The ideal-state fingerprint in results no longer depends on where the target file is stored,
   so the same task run from two directories reports the same fingerprints.
   Ideal-state fingerprint values differ from those reported by earlier versions.
