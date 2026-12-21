@@ -103,6 +103,27 @@ class BatchReuseTests(unittest.TestCase):
                     self.assertEqual(results[0], results[1])
                     self.assertGreater(testing.frame_table(compiled._execution.handle, None)[1], 1)
 
+    def test_cold_cache_keeps_the_draw_that_uses_the_last_query(self):
+        circuit = parse_circuit('H 0')
+        for shots in (1, 2):
+            with self.subTest(shots=shots):
+                result = run(circuit, task={'outputs': [0], 'ideal_state': ZERO_TARGET},
+                             shots=shots, options={'max_queries': 2})
+                self.assertEqual(result['resources']['queries'], 2)
+                self.assertEqual(result['completed'], 1)
+                self.assertEqual(result['status'], 'complete' if shots == 1 else 'failed')
+                stats = result if shots == 1 else result['partial_statistics']
+                self.assertEqual(stats['estimates']['error'], 0.5)
+
+    def test_cached_unit_contribution_rejects_invalid_weights(self):
+        compiled = compile_circuit(parse_circuit('H 0'))
+        rng = Random(7)
+        compiled.sample(rng, noise=NoiseDraw({}, (), (1, 1)))
+        for weight in ((0, 0), (-1, -1)):
+            with self.subTest(weight=weight):
+                with self.assertRaisesRegex(ValueError, 'invalid nonnegative importance weight'):
+                    compiled.sample(rng, noise=NoiseDraw({}, (), weight))
+
     def test_warm_cache_preserves_query_limit_failures_and_completed_prefix(self):
         testing = native_testing.load()
         circuit = parse_circuit('X_ERROR(1/3) 0\nM 0')

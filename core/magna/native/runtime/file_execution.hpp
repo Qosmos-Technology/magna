@@ -129,7 +129,6 @@ struct FrameTable {
         }
         return n;
     }
-    bool full() const { return bytes >= budget; }
     Entry* find(const Frame& protocol) {
         auto found = entries.find(hash(protocol));
         if(found != entries.end())
@@ -138,7 +137,8 @@ struct FrameTable {
         return nullptr;
     }
     // Records masses for a protocol frame, either complete or for one target frame, within the budget.
-    Value* add(Entry* entry, const Frame& protocol, const Frame* target, const HistoryMasses& masses) {
+    Value* add(Entry* entry, const Frame& protocol, const std::optional<Frame>& target, const HistoryMasses& masses) {
+        if(bytes >= budget) return nullptr;
         auto size = value_bytes(masses) + (target ? frame_bytes(*target) : 0) +
                 (entry ? 0 : sizeof(Entry) + frame_bytes(protocol) + 64);
         if(bytes + size > budget) return nullptr;
@@ -387,22 +387,22 @@ private:
         }
         context.compile_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - tick).count();
     }
-    void evaluate_fidelity(HistoryMasses& result, const ActualNoise& noise, const DecisionValues& values,
-            const DecisionValues& recovery_values, const NamedRows& known, const std::vector<int>& outcomes,
-            const Bits& sector, const std::vector<Bits>* numerical = nullptr, const Frame* supplied_frame = nullptr,
-            SamplingNetworkSession* session = nullptr) {
-        auto target = plans.get("target");
-        Frame local;
-        if(!supplied_frame) {
-            local = actual_frame(
-                    *target, target->plan->assignment_transport(), noise, values, recovery_values, "target");
-            supplied_frame = &local;
+    Frame target_frame(const FileBoundary& target, const Frame& frame, const ActualNoise& noise,
+            const DecisionValues& values, const DecisionValues& recovery_values) {
+        if(const auto& continuation = target.plan->compiled.plan.continuation) {
+            context.target_frame_reuses++;
+            return continuation->apply(frame);
         }
+        return actual_frame(target, target.plan->assignment_transport(), noise, values, recovery_values, "target");
+    }
+    void evaluate_fidelity(HistoryMasses& result, FileBoundary& target, const Frame& frame, const NamedRows& known,
+            const std::vector<int>& outcomes, const Bits& sector, const std::vector<Bits>* numerical,
+            SamplingNetworkSession* session) {
         result.target_normalization = target_normalization;
-        auto rows = session ? ReferenceRows{} : history_coordinates(*target, "fidelity", known, numerical);
+        auto rows = session ? ReferenceRows{} : history_coordinates(target, "fidelity", known, numerical);
         result.target_success =
-                (session ? completed_total(*target, "fidelity", *supplied_frame, *session)
-                         : reference_total_coordinates(*target, "fidelity", *supplied_frame, rows, outcomes, sector)) *
+                (session ? completed_total(target, "fidelity", frame, *session)
+                         : reference_total_coordinates(target, "fidelity", frame, rows, outcomes, sector)) *
                 Scalar(1, int64_t(source.target->traced.size()));
         result.error = result.acceptance * target_normalization + *result.target_success * Scalar(-1);
     }
@@ -613,7 +613,7 @@ public:
             const DecisionValues& recovery_values, const NamedRows& known, const std::vector<int>& outcomes,
             const Bits& sector = {}, SamplingNetworkSession* session = nullptr,
             const std::vector<Bits>* numerical = nullptr, const ReferenceRows* sampling_rows = nullptr,
-            const Frame* supplied_frame = nullptr, const Frame* target_frame = nullptr,
+            const Frame* supplied_frame = nullptr, std::optional<Frame>* cached_target = nullptr,
             const Scalar* sampled_mass = nullptr) {
         auto engine = plans.get(source.stage("recovery"));
         Frame local;
@@ -680,31 +680,15 @@ public:
                 result.moments.push_back(total(*engine, {}, events, rhs, x, z, &frame));
         }
         if(source.target) {
-            // All entry points consume the same completed protocol assignment:
-            // batch draws, causal draws, enumeration and explicit assignments.
-            // The target suffix receives no original-location faults.
-            Frame continued;
+            // A cache lookup may already have derived the target frame. On a miss, keep the frame
+            // used for fidelity so insertion needs no plan lookup after the last allowed query.
             auto target = plans.get("target");
-            if(!target_frame && target->plan->compiled.plan.continuation) {
-                continued = target->plan->compiled.plan.continuation->apply(frame);
-                target_frame = &continued;
-                context.target_frame_reuses++;
-            }
-            evaluate_fidelity(
-                    result, noise, values, recovery_values, known, outcomes, sector, numerical, target_frame, session);
+            std::optional<Frame> local_target;
+            auto& assignment = cached_target ? *cached_target : local_target;
+            if(!assignment) assignment = target_frame(*target, frame, noise, values, recovery_values);
+            evaluate_fidelity(result, *target, *assignment, known, outcomes, sector, numerical, session);
         }
         return result;
-    }
-    // The draw's Pauli frame on the target network, derived as evaluate() derives it.
-    // A derivation that evaluate() has already counted for this draw passes counted = false.
-    Frame target_frame(const Frame& frame, const ActualNoise& noise, const DecisionValues& values,
-            const DecisionValues& recovery_values, bool counted = true) {
-        auto target = plans.get("target");
-        if(const auto& continuation = target->plan->compiled.plan.continuation) {
-            if(counted) context.target_frame_reuses++;
-            return continuation->apply(frame);
-        }
-        return actual_frame(*target, target->plan->assignment_transport(), noise, values, recovery_values, "target");
     }
     // Sets the masses of a draw without a sampled history, which depend only on its protocol and target frames,
     // and shares the contribution of a draw with unit weight. A rejected draw never derives its target frame,
@@ -712,45 +696,32 @@ public:
     void evaluate_frames(HistoryResult& result, const DecisionValues& values, const DecisionValues& recovery_values,
             const Frame& frame, const Scalar& sampled_mass) {
         const auto& noise = result.noise;
-        size_t queries = 0;
-        auto evaluated = [&](const Frame* target) {
-            auto before = context.queries;
-            result.masses = evaluate(noise, values, recovery_values, {}, {}, {}, nullptr, &observation.rows,
-                    &observation.coordinates, &frame, target, &sampled_mass);
-            queries = context.queries - before;
-        };
-        FrameTable::Value* value = nullptr;
-        bool found = false;
         auto* entry = frames.find(frame);
-        if(entry && entry->complete) {
-            value = &*entry->complete;
-            found = true;
-        } else if(!entry) {
-            evaluated(nullptr);
-            if(!source.target || result.masses.acceptance.zero())
-                value = frames.add(nullptr, frame, nullptr, result.masses);
-            else if(!frames.full()) {
-                auto target = target_frame(frame, noise, values, recovery_values, false);
-                value = frames.add(nullptr, frame, &target, result.masses);
-            }
-        } else {
-            auto target = target_frame(frame, noise, values, recovery_values);
-            value = entry->find(target);
-            found = value;
-            if(!found) {
-                evaluated(&target);
-                value = frames.add(entry, frame, &target, result.masses);
+        std::optional<Frame> target;
+        FrameTable::Value* value = nullptr;
+        if(entry) {
+            if(entry->complete) value = &*entry->complete;
+            else {
+                target = target_frame(*plans.get("target"), frame, noise, values, recovery_values);
+                value = entry->find(*target);
             }
         }
-        if(found) {
+        if(value) {
             for(size_t j = 0; j < value->queries; j++) {
                 context.check(limits);
                 context.queries++;
             }
             result.masses = value->masses;
-        } else if(value) value->queries = queries;
+        } else {
+            auto before = context.queries;
+            result.masses = evaluate(noise, values, recovery_values, {}, {}, {}, nullptr, &observation.rows,
+                    &observation.coordinates, &frame, &target, &sampled_mass);
+            value = frames.add(entry, frame, target, result.masses);
+            if(value) value->queries = context.queries - before;
+        }
         const auto& weight = noise.weight;
-        bool unit = !result.proposal_denominator && weight.n == weight.d &&
+        // Invalid fractions must reach the ordinary contribution validation even on a cache hit.
+        bool unit = !result.proposal_denominator && !weight.d.neg && !weight.d.zero() && weight.n == weight.d &&
                 (!noise.scientific_weight || *noise.scientific_weight == ScientificValue{0.5, 1});
         if(value && unit) {
             if(!value->unit_contribution)
