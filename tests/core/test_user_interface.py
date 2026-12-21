@@ -162,8 +162,8 @@ class NamespaceTests(unittest.TestCase):
         from magna import operations
         self.assertEqual(set(magna.__all__), {
             'load_circuit', 'parse_circuit', 'load_controllers', 'compile_circuit', 'run', 'enumerate_errors',
-            'compare_samplers', 'CompiledCircuit', 'CircuitFile', 'ControllerRegistry', 'ResourceLimit',
-            'CircuitSyntaxError', 'SourceLocation'})
+            'compare_samplers', 'CompiledCircuit', 'ParallelSampler', 'CircuitFile', 'ControllerRegistry',
+            'ResourceLimit', 'CircuitSyntaxError', 'SourceLocation'})
         for name in magna.__all__:
             self.assertTrue(hasattr(magna, name), name)
         for name in operations.__all__:

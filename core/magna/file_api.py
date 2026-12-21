@@ -61,16 +61,21 @@ def load_controllers(path):
     data = _read_json(path)
     if data.get('schema_version', 1) != 1:
         raise ValueError('unsupported controller schema_version')
+    source_dir = str(Path(path).resolve().parent) if isinstance(path, (str, Path)) else None
     registry = ControllerRegistry()
     for name, spec in data.get('bindings', {}).items():
         module, sep, function = spec['import'].partition(':')
         if not sep or not module or not function or '.' in function:
             raise ValueError('controller import must be package.module:function')
         try:
-            callback = getattr(importlib.import_module(module), function)
+            imported = importlib.import_module(module)
+            callback = getattr(imported, function)
         except (ImportError, AttributeError) as exc:
             raise ValueError(f'controller binding {name!r} cannot import {spec["import"]!r}: {exc}') from exc
-        registry.register(name, callback, version=spec['version'], config=spec.get('config', {}))
+        binding = registry.register(name, callback, version=spec['version'], config=spec.get('config', {}))
+        object.__setattr__(binding, '_import_spec', spec['import'])
+        if source_dir is not None:
+            object.__setattr__(binding, '_search_paths', (source_dir,))
     return registry
 
 
@@ -395,18 +400,83 @@ def _print_sampling_progress(completed, shots, method, efficiency):
 _RUN_COUNTERS = ('queries', 'compilations', 'kernel_seconds', 'compile_seconds', 'decoder_seconds', 'support_seconds')
 
 
+def _build_run_result(compiled, *, summary, shots, seed, workers, failures, preparation_failed,
+                      used_counters, total_seconds, sampling_seconds, startup_seconds=None):
+    summary = dict(summary)
+    completed = summary.pop('completed')
+    weights = _format_weight_summary(summary.pop('weights'), compiled.noise_schedule,
+                                     compiled.options['history_sampler'])
+    efficiency = summary.pop('efficiency')
+    records = summary.pop('sampled_records')
+    timings = dict(
+        total_seconds=total_seconds,
+        compile_seconds=used_counters['compile_seconds'],
+        preparation_seconds=compiled._compilation.get('preparation_seconds'),
+        sampling_seconds=sampling_seconds,
+        query_seconds=used_counters['kernel_seconds'],
+        decoder_seconds=used_counters['decoder_seconds'],
+        support_seconds=used_counters['support_seconds'],
+    )
+    if startup_seconds is not None:
+        timings['startup_seconds'] = startup_seconds
+    result = dict(
+        schema_version=SCHEMA_VERSION, software_version=PACKAGE_VERSION,
+        status='failed' if failures else 'complete', requested=shots, completed=completed,
+        failed=0 if preparation_failed else len(failures),
+        not_attempted=shots if preparation_failed else shots - completed - len(failures),
+        seed=seed, workers=workers, route=compiled.route,
+        method=('global_boundary_with_noise_importance_sampling'
+                if compiled.noise_schedule.sampling['method'] == 'importance'
+                else 'global_boundary_with_independent_original_noise'),
+        sampling=compiled.noise_schedule.to_dict(history_sampler=compiled.options['history_sampler']),
+        evaluation=compiled.evaluation(),
+        normalization='mean joint contributions; conditional error is ratio of aggregate means',
+        uncertainty='IID draw standard errors; conditional ratio uses paired delta method; null for fewer than two draws',
+        weights=weights,
+        history_sampler=compiled.options.get('history_sampler', 'affine_support'),
+        efficiency=efficiency,
+        fingerprints=dict(
+            circuit=fingerprint(compiled._source_circuit.to_text()),
+            task=fingerprint(compiled.task['raw']),
+            controllers=fingerprint({name: b.fingerprint for name, b in compiled.circuit.controllers.bindings.items()}),
+            options=fingerprint(compiled.options),
+            # Hash the target's content and specification; evaluation reports its file path.
+            ideal_state=(None if compiled.ideal_state is None or compiled._error_observables is not None
+                         else fingerprint({k: v for k, v in compiled.ideal_state.to_dict().items() if k != 'source'})),
+            recovery=None if compiled.recovery is None else compiled.recovery.circuit.fingerprint,
+        ),
+        timings=timings,
+        resources=dict(queries=used_counters['queries'], compilations=used_counters['compilations'],
+                       limits=compiled.options, compilation=deepcopy(compiled._compilation)),
+        failures=failures,
+        sampled_records=[list(row) for row in records] if compiled.task['sample_records'] else None,
+        **summary,
+    )
+    if failures:
+        fields = ('estimates', 'standard_errors', 'estimates_scientific', 'standard_errors_scientific')
+        result['partial_statistics'] = {k: result[k] for k in fields if k in result}
+        for key in fields:
+            if key in result:
+                result[key] = None
+    result['fingerprints']['sampling'] = fingerprint(compiled.noise_schedule.sampling)
+    return result
+
+
 def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
-        ideal_state=None, recovery=None, sampling=None, progress_every=None):
+        ideal_state=None, recovery=None, sampling=None, progress_every=None, workers=1):
     """Draw shots histories and return the aggregate result dictionary.
 
     circuit is a path, a loaded CircuitFile or a CompiledCircuit.
     A compiled circuit already fixes its task, options, controllers, targets
     and sampling, so those arguments must then be omitted; repeated calls
-    reuse its preparation.
+    reuse its preparation. workers selects the number of CPU worker processes;
+    one runs in the current process and preserves the serial random stream.
     """
     from . import _native
     if type(shots) is not int or shots < 1: raise ValueError(f'shots must be a positive integer, not {shots!r}')
     if type(seed) is not int: raise ValueError(f'seed must be an integer, not {seed!r}')
+    if type(workers) is not int or workers < 1:
+        raise ValueError(f'workers must be a positive integer, not {workers!r}')
     if progress_every is not None and (type(progress_every) is not int or progress_every < 1):
         raise ValueError(f'progress_every must be a positive integer, not {progress_every!r}')
     started = monotonic(); failures = []; preparation_failed = False; baseline = None
@@ -428,6 +498,14 @@ def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
             if not hasattr(exc, 'compiled_task'): raise
             compiled = exc.compiled_task; preparation_failed = True
             failures.append(dict(phase='preparation', shot=None, type=type(exc).__name__, message=str(exc)))
+    if not preparation_failed and workers > 1:
+        compiled._configure_execution()
+        if compiled._compilation['status'] == 'configuration_changed':
+            compiled._prepare_task()
+        from .cpu_parallel import ParallelSampler
+        with ParallelSampler(compiled, workers=workers) as sampler:
+            return sampler.run(shots=shots, seed=seed, progress_every=progress_every,
+                               _started=started, _include_compilation=(baseline is None))
     rng = Random(seed); batch = _native.make_file_batch()
     sampling_started = monotonic(); sampling_seconds = 0.; completed = 0
     compiled._configure_execution()
@@ -449,44 +527,18 @@ def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
     used = {name: state[name]-(baseline[name] if baseline else 0) for name in _RUN_COUNTERS}
     sampling_seconds += monotonic()-sampling_started
     summary = _native.file_batch_summary(batch)
-    completed = summary.pop('completed')
-    weights = _format_weight_summary(summary.pop('weights'), compiled.noise_schedule, compiled.options['history_sampler'])
-    efficiency = summary.pop('efficiency'); records = summary.pop('sampled_records')
-    result = dict(schema_version=SCHEMA_VERSION, software_version=PACKAGE_VERSION,
-        status='failed' if failures else 'complete', requested=shots, completed=completed,
-        failed=0 if preparation_failed else len(failures),
-        not_attempted=shots if preparation_failed else shots-completed-len(failures), seed=seed, route=compiled.route,
-        method='global_boundary_with_noise_importance_sampling' if compiled.noise_schedule.sampling['method'] == 'importance'
-               else 'global_boundary_with_independent_original_noise',
-        sampling=compiled.noise_schedule.to_dict(history_sampler=compiled.options['history_sampler']),
-        evaluation=compiled.evaluation(),
-        normalization='mean joint contributions; conditional error is ratio of aggregate means',
-        uncertainty='IID draw standard errors; conditional ratio uses paired delta method; null for fewer than two draws',
-        weights=weights,
-        history_sampler=compiled.options.get('history_sampler', 'affine_support'),
-        efficiency=efficiency,
-        fingerprints=dict(circuit=fingerprint(compiled._source_circuit.to_text()), task=fingerprint(compiled.task['raw']),
-                          controllers=fingerprint({name:b.fingerprint for name,b in compiled.circuit.controllers.bindings.items()}), options=fingerprint(compiled.options),
-                          # Hash the target's content and specification; evaluation reports its file path.
-                          ideal_state=None if compiled.ideal_state is None or compiled._error_observables is not None
-                                      else fingerprint({k: v for k, v in compiled.ideal_state.to_dict().items() if k != 'source'}),
-                          recovery=None if compiled.recovery is None else compiled.recovery.circuit.fingerprint),
-        timings=dict(total_seconds=monotonic()-started, compile_seconds=used['compile_seconds'],
-                     preparation_seconds=compiled._compilation.get('preparation_seconds'),
-                     sampling_seconds=sampling_seconds,
-                     query_seconds=used['kernel_seconds'], decoder_seconds=used['decoder_seconds'],
-                     support_seconds=used['support_seconds']),
-        resources=dict(queries=used['queries'], compilations=used['compilations'], limits=compiled.options,
-                       compilation=deepcopy(compiled._compilation)), failures=failures,
-        sampled_records=[list(row) for row in records] if compiled.task['sample_records'] else None,
-        **summary)
-    if failures:
-        fields = ('estimates','standard_errors','estimates_scientific','standard_errors_scientific')
-        result['partial_statistics'] = {k: result[k] for k in fields if k in result}
-        for key in fields:
-            if key in result: result[key] = None
-    result['fingerprints']['sampling'] = fingerprint(compiled.noise_schedule.sampling)
-    return result
+    return _build_run_result(
+        compiled,
+        summary=summary,
+        shots=shots,
+        seed=seed,
+        workers=workers,
+        failures=failures,
+        preparation_failed=preparation_failed,
+        used_counters=used,
+        total_seconds=monotonic() - started,
+        sampling_seconds=sampling_seconds,
+    )
 
 
 def _number(value):
@@ -618,6 +670,8 @@ def _parser():
     run_command = command('run', 'Sample the task and report acceptance, error and conditional error.')
     run_command.add_argument('--shots', type=int, default=1, metavar='N', help='number of draws (default 1)')
     run_command.add_argument('--seed', type=int, default=0, metavar='N', help='random seed (default 0)')
+    run_command.add_argument('--workers', type=int, default=1, metavar='N',
+                             help='CPU worker processes (positive integer, default 1)')
     run_command.add_argument('--progress-every', type=int, metavar='N',
                              help='print progress and kappa to standard error every N draws')
     enumerate_command = command('enumerate', 'Sum every fault pattern up to a maximum weight exactly.',
@@ -652,7 +706,7 @@ def main(argv=None):
             lines = _summarize_enumeration(result)
         elif args.command == 'run':
             result = run(circuit, shots=args.shots, seed=args.seed, options=options, sampling=sampling,
-                         progress_every=args.progress_every, **targets)
+                         progress_every=args.progress_every, workers=args.workers, **targets)
             lines = _summarize_run(result)
         elif args.command == 'compare-samplers':
             from .sampler_decision import compare_samplers

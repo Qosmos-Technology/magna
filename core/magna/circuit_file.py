@@ -83,6 +83,8 @@ class ControllerBinding:
     version: str
     callback: object = field(repr=False, compare=False)
     config: object = field(default_factory=dict)
+    _import_spec: str | None = field(default=None, init=False, repr=False, compare=False)
+    _search_paths: tuple = field(default=(), init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.name in _BUILTIN_CONTROLS or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", self.name):
@@ -127,8 +129,12 @@ class ControllerRegistry:
         for binding in source:
             if not isinstance(binding, ControllerBinding):
                 raise TypeError("registry entries must be ControllerBinding objects")
-            self.register(binding.name, binding.callback, version=binding.version,
-                          config=json.loads(binding._config_json))
+            copied = self.register(binding.name, binding.callback, version=binding.version,
+                                   config=json.loads(binding._config_json))
+            if binding._import_spec is not None:
+                object.__setattr__(copied, '_import_spec', binding._import_spec)
+            if binding._search_paths:
+                object.__setattr__(copied, '_search_paths', binding._search_paths)
 
     def register(self, name, callback, *, version, config=None):
         if name in self._bindings:
