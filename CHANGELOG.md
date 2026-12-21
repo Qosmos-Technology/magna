@@ -25,8 +25,8 @@ Notable changes to magna, newest first.
 
 ### Fixed
 
-- Exact enumeration no longer fails when a decoder reads more than `max_record_bits` bits
-  that the enumerated faults fully determine.
+- Exact enumeration accepts decoder inputs wider than `max_record_bits`
+  when the sampling network has already identified a unique input.
 - The ideal-state fingerprint in results no longer depends on where the target file is stored,
   so the same task run from two directories reports the same fingerprints.
   Ideal-state fingerprint values differ from those reported by earlier versions.
