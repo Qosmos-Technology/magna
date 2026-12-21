@@ -54,7 +54,7 @@ An experimental [CUDA backend](docs/software/cuda.md) runs physical and importan
 
 - [Overview](docs/software/index.md), [installation](docs/software/install.md) and [tutorial](docs/software/getting-started.md)
 - [Concepts](docs/software/concepts.md): what is exact, what is sampled, and how results are defined
-- User guide: [circuit files](docs/software/circuit-format.md), [noise](docs/software/noise.md),
+- User guide: [circuit files](docs/software/circuit-format.md), [error model](docs/software/noise.md),
   [classical feedback and decoders](docs/software/controllers.md), [tasks and targets](docs/software/tasks.md),
   [results](docs/software/results.md), [sampling methods](docs/software/sampling.md), [exact enumeration](docs/software/enumeration.md)
 - Reference: [command line](docs/software/cli.md), [Python API](docs/software/api.md),
