@@ -49,6 +49,23 @@ assert run(parse_circuit('I 0'), shots=4, seed=9)['status'] == 'complete'
         result = json.loads((self.directory / 'result.json').read_text())
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(result['completed'], 4)
+        self.assertEqual(result['workers'], 1)
+
+        # Both the parent and spawned workers must find the installed package
+        # and the copied task's decoder with no checkout on the import path.
+        path = self.directory / 'task' / 'run.json'
+        config = json.loads(path.read_text())
+        config.update(workers=2, shots=64, seed=7)
+        path.write_text(json.dumps(config))
+        results = []
+        for workers, extra in ((2, []), (3, ['--workers', '3'])):
+            process = subprocess.run([INSTALLED_PYTHON, '-I', 'run_task.py', 'task', *extra],
+                                     cwd=self.directory, capture_output=True, text=True, timeout=60)
+            self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
+            result = json.loads(process.stdout)
+            self.assertEqual((result['workers'], result['completed'], result['status']), (workers, 64, 'complete'))
+            results.append({key: result[key] for key in ('estimates', 'standard_errors', 'weights', 'efficiency')})
+        self.assertEqual(results[0], results[1])
 
     def test_installed_record_success_entry(self):
         self.python('''
