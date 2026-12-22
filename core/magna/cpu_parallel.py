@@ -5,6 +5,7 @@ isolated heap and Python interpreter (GIL), draws faults and histories from an
 indexed Philox4x32-10 stream, and returns compact C++ FileBatch statistics for
 deterministic chunk-order merging in the parent.
 """
+from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
@@ -71,6 +72,7 @@ def _module_search_paths(module_name):
 
 def _snapshot_controllers(circuit):
     """Serialize all controller bindings referenced by a circuit; fail fast if unpicklable."""
+    from .circuit_file import _module_identity
     used = {inst.control_name for inst in circuit.analysis.external_instructions}
     if not used:
         return ()
@@ -78,13 +80,11 @@ def _snapshot_controllers(circuit):
     for name in sorted(used):
         binding = circuit.controllers.resolve(name)
         if binding._import_spec is not None:
-            paths = list(binding._search_paths)
             module_name = binding._import_spec.partition(':')[0]
-            for extra in _module_search_paths(module_name):
-                if extra not in paths:
-                    paths.append(extra)
+            if _module_identity(sys.modules.get(module_name)) != binding._import_identity:
+                raise ValueError(f'decoder module {module_name!r} changed since load_controllers()')
             entries.append(('import', binding.name, binding.version, binding._config_json,
-                            binding._import_spec, tuple(paths)))
+                            binding._import_spec, _module_search_paths(module_name), binding._import_identity))
         else:
             try:
                 payload = pickle.dumps(binding.callback)
@@ -93,32 +93,36 @@ def _snapshot_controllers(circuit):
                     f'controller binding {name!r} is not picklable for parallel worker processes; '
                     'define it at module top level or load it with load_controllers()'
                 ) from exc
-            extra = _module_search_paths(getattr(binding.callback, '__module__', None))
-            entries.append(('pickle', binding.name, binding.version, binding._config_json, payload, extra))
+            module_name = getattr(binding.callback, '__module__', None)
+            entries.append(('pickle', binding.name, binding.version, binding._config_json, payload,
+                            _module_search_paths(module_name), _module_identity(sys.modules.get(module_name))))
     return tuple(entries)
 
 
 def _restore_controllers(entries):
     if not entries:
         return None
-    from .circuit_file import ControllerRegistry
+    from .circuit_file import ControllerRegistry, _module_identity
     registry = ControllerRegistry()
     for entry in entries:
-        kind, name, version, config_json, target, search_paths = entry
-        for path in reversed(search_paths):
-            if path and path not in sys.path:
-                sys.path.insert(0, path)
+        kind, name, version, config_json, target, search_paths, identity = entry
+        # Restore the parent's actual module roots, even if the caller removed
+        # them after loading. A JSON file's directory confers no import priority.
+        sys.path[:] = [*search_paths, *(p for p in sys.path if p not in search_paths)]
         if kind == 'import':
             module_name, _, func_name = target.partition(':')
             callback = getattr(importlib.import_module(module_name), func_name)
         elif kind == 'pickle':
             callback = pickle.loads(target)
+            module_name = getattr(callback, '__module__', None)
         else:
             raise ValueError(f'unknown controller snapshot kind: {kind!r}')
+        if _module_identity(sys.modules.get(module_name)) != identity:
+            raise ValueError(f'decoder module {module_name!r} differs from the parent')
         binding = registry.register(name, callback, version=version, config=json.loads(config_json))
         if kind == 'import':
             object.__setattr__(binding, '_import_spec', target)
-            object.__setattr__(binding, '_search_paths', tuple(search_paths))
+            object.__setattr__(binding, '_import_identity', identity)
     return registry
 
 
@@ -248,16 +252,9 @@ def _chunk_size(route, shots):
     return max(1, shots // 8)
 
 
-def _make_chunks(shots, offset, chunk_size):
-    chunks = []
-    pos = 0
-    index = 0
-    while pos < shots:
-        count = min(chunk_size, shots - pos)
-        chunks.append((index, offset + pos, count))
-        pos += count
-        index += 1
-    return chunks
+def _budget_message(option, limit):
+    reason = ('quantum-query budget' if option == 'max_queries' else 'time budget between quantum queries')
+    return f'run reached its {reason} ({option} = {limit})'
 
 
 def _empty_counters():
@@ -312,19 +309,26 @@ def _serve(connection, compiled):
         kind = command[0]
         if kind != 'chunk':
             raise RuntimeError(f'unknown worker command: {kind!r}')
-        _, chunk_index, seed_u64, offset, count, max_queries, max_seconds = command
+        _, chunk_index, seed_u64, offset, count, max_queries, deadline, first_progress, interval = command
         run_options = dict(base_options)
         if max_queries is not None:
             run_options['max_queries'] = max_queries
-        if max_seconds is not None:
-            run_options['max_seconds'] = max_seconds
+        if deadline is not None:
+            run_options['max_seconds'] = max(0., deadline - monotonic())
         _native.configure_file_execution(handle, run_options)
         _native.begin_file_execution_run(handle)
         before = _native.file_execution_counters(handle)
         batch = _native.make_file_batch(True)
         failure = None
         try:
-            _native.advance_file_batch_indexed(handle, batch, seed_u64, offset, count)
+            done = 0
+            # Keep a single accumulator for the logical chunk. Snapshots used for
+            # progress omit records and do not change the arithmetic of the result.
+            if interval is not None:
+                for end in range(first_progress, count, interval):
+                    done = _native.advance_file_batch_indexed(handle, batch, seed_u64, offset + done, end - done)
+                    connection.send(('progress', chunk_index, _native.export_file_batch(batch, False)))
+            _native.advance_file_batch_indexed(handle, batch, seed_u64, offset + done, count - done)
         except (RuntimeError, ValueError, ArithmeticError, MemoryError) as exc:
             failure = (
                 type(exc).__name__,
@@ -359,7 +363,6 @@ class _Worker:
     worker_id: int
     process: object
     connection: object
-    in_flight: tuple | None = None  # (chunk_index, chunk_offset, chunk_count)
 
 
 def _close_selected(selected, abort=False):
@@ -451,6 +454,8 @@ class ParallelSampler:
         started = perf_counter()
         new_ids = []
         while len(self._workers) < needed:
+            if deadline is not None and monotonic() >= deadline:
+                raise TimeoutError('CPU parallel sampling exceeded timeout during worker startup')
             wid = self._next_worker_id
             self._next_worker_id += 1
             parent, child = self._context.Pipe()
@@ -504,10 +509,128 @@ class ParallelSampler:
                     raise RuntimeError(f'CPU worker {wid} exited during startup (code {worker.process.exitcode})')
         return perf_counter() - started
 
-    def run(self, shots=1, *, seed=0, offset=0, progress_every=None, _started=None, _include_compilation=False):
+    def _sample_chunks(self, workers, batch, counters, shots, seed, offset, size, progress_every,
+                       queries_left, deadline, pool_deadline):
+        """Reserve queries at dispatch and merge a bounded window in draw order."""
+        from . import _native
+        from .file_api import _print_sampling_progress
+
+        idle = deque(workers)
+        active = {}  # chunk -> (worker, reserved queries)
+        ready_chunks = {}
+        checkpoints = {}
+        next_dispatch = next_commit = completed = 0
+        stop = (shots + size - 1) // size
+        progress_seconds = 0.
+        failure = None
+
+        def report(*prefix):
+            nonlocal progress_seconds
+            tick = perf_counter()
+            efficiency = _native.file_batch_efficiency(batch, *prefix)
+            _print_sampling_progress(efficiency['completed'], shots, self._options['history_sampler'], efficiency)
+            progress_seconds += perf_counter() - tick
+
+        def limit_failure(option):
+            return dict(phase='sampling', shot=completed, type='ResourceLimit',
+                        message=_budget_message(option, self._options[option]))
+
+        while next_commit < stop:
+            # A straggler must not let other workers run arbitrarily far ahead.
+            while idle and next_dispatch < min(stop, next_commit + len(workers)):
+                if deadline is not None and monotonic() >= deadline:
+                    break
+                pos = next_dispatch * size
+                count = min(size, shots - pos)
+                grant = None
+                if queries_left is not None:
+                    bound = count * self._compiled._max_queries_per_draw
+                    # Only the first outstanding chunk may use a partial grant.
+                    # Earlier chunks can still refund skipped output queries.
+                    if not queries_left or (queries_left < bound and next_dispatch != next_commit):
+                        break
+                    grant = min(queries_left, bound)
+                    queries_left -= grant
+                worker = idle.popleft()
+                first = progress_every - pos % progress_every if progress_every else None
+                worker.connection.send(('chunk', next_dispatch, seed, offset + pos, count, grant,
+                                        deadline, first, progress_every))
+                active[next_dispatch] = worker, grant
+                next_dispatch += 1
+
+            if not active:
+                failure = limit_failure('max_queries' if queries_left == 0 else 'max_seconds')
+                break
+
+            # The native deadline stops new work between queries. Allow workers
+            # to send their completed prefix before reaping a stuck callback.
+            wait_until = None if deadline is None else deadline + 1.
+            if pool_deadline is not None and (wait_until is None or pool_deadline < wait_until):
+                wait_until = pool_deadline
+            remaining = None if wait_until is None else max(0., wait_until - monotonic())
+            handles = [h for w, _ in active.values() for h in (w.connection, w.process.sentinel)]
+            ready = wait(handles, timeout=remaining) if remaining != 0. else []
+            if not ready:
+                if wait_until == pool_deadline:
+                    raise TimeoutError('CPU parallel sampling exceeded timeout')
+                failure = limit_failure('max_seconds')
+                break
+
+            for idx, (worker, grant) in list(active.items()):
+                if worker.connection not in ready and worker.process.sentinel not in ready:
+                    continue
+                try:
+                    message = worker.connection.recv()
+                except (EOFError, OSError) as exc:
+                    raise RuntimeError(f'CPU worker {worker.worker_id} disconnected') from exc
+                kind = message[0]
+                if kind == 'error':
+                    raise RuntimeError(f'CPU worker {worker.worker_id} failed:\n{message[1]}')
+                if kind not in ('progress', 'chunk_done') or message[1] != idx:
+                    raise RuntimeError(f'unexpected CPU worker response for chunk {idx}')
+                if kind == 'progress':
+                    checkpoints.setdefault(idx, []).append(message[2])
+                    continue
+
+                _, _, encoded, delta, error = message
+                del active[idx]
+                idle.append(worker)
+                if grant is not None:
+                    queries_left += grant - delta['queries']
+                ready_chunks[idx] = encoded, delta, error
+                if error is not None:
+                    stop = min(stop, idx + 1)
+
+            while next_commit < stop:
+                for prefix in checkpoints.pop(next_commit, ()):
+                    report(prefix)
+                if next_commit not in ready_chunks:
+                    break
+                encoded, delta, error = ready_chunks.pop(next_commit)
+                completed = _native.merge_file_batch(batch, encoded)
+                _accumulate_counters(counters, delta)
+                next_commit += 1
+                if error is not None:
+                    err_type, message, option, _, _ = error
+                    if option in _RUNTIME_BUDGET_OPTIONS:
+                        message = _budget_message(option, self._options[option])
+                    failure = dict(phase='sampling', shot=completed, type=err_type, message=message)
+                    break
+                if progress_every and (completed % progress_every == 0 or completed == shots):
+                    report()
+
+            excess = [i for i in active if i >= stop]
+            self._reap_workers([active.pop(i)[0].worker_id for i in excess])
+
+        if active:
+            self._reap_workers([w.worker_id for w, _ in active.values()])
+        discarded = sum(delta['queries'] for _, delta, _ in ready_chunks.values())
+        return failure, progress_seconds, discarded
+
+    def run(self, shots=1, *, seed=0, offset=0, progress_every=None, _started=None, _preparation=None):
         """Sample ``shots`` histories across the worker processes and return a standard result dictionary."""
         from . import _native
-        from .file_api import _RUN_COUNTERS, _build_run_result, _print_sampling_progress
+        from .file_api import _build_run_result
 
         self._check_owner()
         if not self._lock.acquire(blocking=False):
@@ -532,191 +655,62 @@ class ParallelSampler:
             pool_deadline = None if self._timeout is None else monotonic() + self._timeout
 
             max_queries = self._options.get('max_queries')
+            queries_left = max_queries
+            if max_queries is not None and _preparation:
+                queries_left = max(0, max_queries - _preparation['queries'])
             max_seconds = self._options.get('max_seconds')
-            # When run() also compiled, max_seconds includes compilation (matching serial run()).
-            budget_start = total_start
-            budget_deadline = None if max_seconds is None else budget_start + max_seconds
-
-            chunk_size = _chunk_size(self._compiled.route, shots)
-            chunks = _make_chunks(shots, offset, chunk_size)
-            active_count = min(self._workers_count, len(chunks))
-
-            startup_seconds = 0.0
-            sampling_seconds = 0.0
+            deadline = None if max_seconds is None else total_start + max_seconds
+            size = _chunk_size(self._compiled.route, shots)
+            active_count = min(self._workers_count, (shots + size - 1) // size)
+            startup_seconds = sampling_seconds = 0.
             batch = _native.make_file_batch(True)
             total_counters = _empty_counters()
-            failures = []
-
+            discarded = 0
+            budget_first = deadline is not None and (pool_deadline is None or deadline <= pool_deadline)
             try:
-                startup_seconds = self._ensure_workers(active_count, pool_deadline)
-
-                sampling_tick = perf_counter()
-                idle_workers = [w for w in list(self._workers.values())[:active_count]]
-                in_flight = {}  # worker_id -> _Worker
-                completed_buffer = {}  # chunk_index -> (encoded, delta, failure)
-                next_dispatch = 0
-                next_commit = 0
-                stop_index = len(chunks)
-                stop_reason = None  # ('ResourceLimit', message) when parent-level budget triggers
-                next_progress = progress_every
-
-                def dispatch_available():
-                    nonlocal next_dispatch, stop_index, stop_reason
-                    while idle_workers and next_dispatch < stop_index:
-                        if budget_deadline is not None and monotonic() >= budget_deadline:
-                            stop_index = next_commit
-                            stop_reason = ('ResourceLimit', 'run reached its time budget between quantum queries')
-                            return
-                        if max_queries is not None and total_counters['queries'] >= max_queries:
-                            stop_index = next_commit
-                            stop_reason = ('ResourceLimit', 'run reached its quantum-query budget')
-                            return
-                        worker = idle_workers.pop(0)
-                        c_idx, c_offset, c_count = chunks[next_dispatch]
-                        next_dispatch += 1
-                        rem_queries = None if max_queries is None else max(1, max_queries - total_counters['queries'])
-                        rem_seconds = None if budget_deadline is None else max(1e-6, budget_deadline - monotonic())
-                        worker.in_flight = (c_idx, c_offset, c_count)
-                        worker.connection.send(('chunk', c_idx, seed_u64, c_offset, c_count, rem_queries, rem_seconds))
-                        in_flight[worker.worker_id] = worker
-
-                def commit_ready():
-                    nonlocal next_commit, next_progress, stop_index, stop_reason, sampling_tick, sampling_seconds
-                    while next_commit in completed_buffer:
-                        if stop_reason is not None and next_commit >= stop_index:
-                            return
-                        encoded, delta, failure = completed_buffer.pop(next_commit)
-                        _native.merge_file_batch(batch, encoded)
-                        _accumulate_counters(total_counters, delta)
-                        completed_count = _native.file_batch_efficiency(batch)['completed']
-                        next_commit += 1
-                        if progress_every is not None and next_progress is not None and (
-                                completed_count >= next_progress or completed_count == shots):
-                            sampling_seconds += perf_counter() - sampling_tick
-                            _print_sampling_progress(
-                                completed_count, shots,
-                                self._compiled.options['history_sampler'],
-                                _native.file_batch_efficiency(batch),
-                            )
-                            sampling_tick = perf_counter()
-                            if completed_count >= shots:
-                                next_progress = None
-                            else:
-                                while next_progress <= completed_count:
-                                    next_progress += progress_every
-                        if failure is not None:
-                            err_type, err_msg, _, _, _ = failure
-                            failures.append(dict(phase='sampling', shot=completed_count,
-                                                 type=err_type, message=err_msg))
-                            stop_index = next_commit
-                            return
-                        if max_queries is not None and total_counters['queries'] >= max_queries and next_commit < len(chunks):
-                            stop_index = next_commit
-                            stop_reason = ('ResourceLimit', 'run reached its quantum-query budget')
-                            return
-                        if budget_deadline is not None and monotonic() >= budget_deadline and next_commit < len(chunks):
-                            stop_index = next_commit
-                            stop_reason = ('ResourceLimit', 'run reached its time budget between quantum queries')
-                            return
-
-                dispatch_available()
-                while next_commit < stop_index and (in_flight or next_dispatch < stop_index):
-                    # Abort any workers running chunks strictly beyond the earliest failure/stop point.
-                    excess = [wid for wid, w in in_flight.items() if w.in_flight[0] >= stop_index]
-                    if excess:
-                        for wid in excess:
-                            in_flight.pop(wid, None)
-                        self._reap_workers(excess, abort=True)
-                    if not in_flight:
-                        if stop_reason is not None or failures:
-                            break
-                        dispatch_available()
-                        if not in_flight:
-                            break
-
-                    wait_deadline = pool_deadline
-                    if budget_deadline is not None:
-                        wait_deadline = budget_deadline if wait_deadline is None else min(wait_deadline, budget_deadline)
-                    remaining = None if wait_deadline is None else max(0.0, wait_deadline - monotonic())
-                    if remaining == 0.0:
-                        if pool_deadline is not None and monotonic() >= pool_deadline:
-                            raise TimeoutError('CPU parallel sampling exceeded timeout')
-                        stop_index = next_commit
-                        stop_reason = ('ResourceLimit', 'run reached its time budget between quantum queries')
-                        break
-
-                    handles = [w.connection for w in in_flight.values()]
-                    handles += [w.process.sentinel for w in in_flight.values()]
-                    ready = wait(handles, timeout=remaining)
-                    if not ready:
-                        if pool_deadline is not None and monotonic() >= pool_deadline:
-                            raise TimeoutError('CPU parallel sampling exceeded timeout')
-                        stop_index = next_commit
-                        stop_reason = ('ResourceLimit', 'run reached its time budget between quantum queries')
-                        break
-
-                    for wid, worker in list(in_flight.items()):
-                        if worker.connection in ready:
-                            try:
-                                message = worker.connection.recv()
-                            except (EOFError, OSError) as exc:
-                                raise RuntimeError(f'CPU worker {wid} disconnected') from exc
-                            kind = message[0]
-                            if kind == 'error':
-                                raise RuntimeError(f'CPU worker {wid} failed:\n{message[1]}')
-                            if kind != 'chunk_done':
-                                raise RuntimeError(f'CPU worker {wid} sent unexpected message {kind!r}')
-                            _, c_idx, encoded, delta, failure = message
-                            in_flight.pop(wid)
-                            worker.in_flight = None
-                            idle_workers.append(worker)
-                            completed_buffer[c_idx] = (encoded, delta, failure)
-                            if failure is not None:
-                                stop_index = min(stop_index, c_idx + 1)
-                        elif worker.process.sentinel in ready:
-                            worker.process.join()
-                            raise RuntimeError(f'CPU worker {wid} exited unexpectedly (code {worker.process.exitcode})')
-
-                    commit_ready()
-                    if failures or stop_reason is not None:
-                        break
-                    dispatch_available()
-
-                # Cleanly reap any workers still running discarded in-flight chunks after stop/failure.
-                if in_flight:
-                    aborted = list(in_flight.keys())
-                    in_flight.clear()
-                    self._reap_workers(aborted, abort=True)
-
-                if not failures and stop_reason is not None:
-                    completed_count = _native.file_batch_efficiency(batch)['completed']
-                    failures.append(dict(phase='sampling', shot=completed_count,
-                                         type=stop_reason[0], message=stop_reason[1]))
-
-                sampling_seconds += perf_counter() - sampling_tick
+                previous = set(self._workers)
+                try:
+                    startup_seconds = self._ensure_workers(active_count, deadline if budget_first else pool_deadline)
+                except TimeoutError:
+                    if not budget_first:
+                        raise
+                    self._reap_workers(self._workers.keys() - previous)
+                    startup_seconds = perf_counter() - call_start
+                    failure = dict(phase='sampling', shot=0, type='ResourceLimit',
+                                   message=_budget_message('max_seconds', max_seconds))
+                else:
+                    sampling_tick = perf_counter()
+                    failure, printing, discarded = self._sample_chunks(
+                        list(self._workers.values())[:active_count], batch, total_counters, shots, seed_u64,
+                        offset, size, progress_every, queries_left, deadline, pool_deadline)
+                    sampling_seconds = perf_counter() - sampling_tick - printing
             except BaseException:
                 self._shutdown(abort=True)
                 raise
 
             _native.include_file_execution_counters(self._compiled._execution.handle, total_counters)
-            state = self._compiled._sync_execution()
-            used = ({name: state[name] for name in _RUN_COUNTERS}
-                    if _include_compilation else total_counters)
+            self._compiled._sync_execution()
+            if _preparation:
+                _accumulate_counters(total_counters, _preparation)
             summary = _native.file_batch_summary(batch)
             total_seconds = (monotonic() - total_start) if _started is not None else (perf_counter() - call_start)
-            return _build_run_result(
+            result = _build_run_result(
                 self._compiled,
                 summary=summary,
                 shots=shots,
                 seed=seed,
                 workers=self._workers_count,
-                failures=failures,
+                offset=offset,
+                failures=[failure] if failure else [],
                 preparation_failed=False,
-                used_counters=used,
+                used_counters=total_counters,
                 total_seconds=total_seconds,
                 sampling_seconds=sampling_seconds,
                 startup_seconds=startup_seconds,
             )
+            if discarded:
+                result['resources']['discarded_queries'] = discarded
+            return result
         finally:
             self._lock.release()
 

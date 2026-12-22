@@ -343,6 +343,17 @@ public:
     bool needs_history() const {
         return nonlinear() || !source.guarded_ids.empty() || !task.boundaries.sample_records.empty();
     }
+    // Reserve a complete indexed draw before scheduling it out of order.
+    // Zero acceptance can skip observables and fidelity, so this is an upper bound.
+    size_t max_queries_per_draw() const {
+        size_t bound = 1 + task.boundaries.observables.size() + size_t(source.target.has_value());
+        if(proposal) return bound + 1; // one final history mass
+        auto marginal = [](const ObservationRequest& r) { return r.pending && !r.affine; };
+        for(const auto& r : observation.protocol) bound += marginal(r);
+        for(const auto& r : observation.recovery) bound += marginal(r);
+        if(observation.samples) bound += marginal(*observation.samples);
+        return bound;
+    }
     void prepare_sector(FileBoundary& engine, FileBoundary* target) {
         sector_rows.clear();
         sector_support = {};

@@ -151,11 +151,13 @@ Set `workers` to a positive integer to sample across multiple CPU worker process
 ```python
 from magna import compile_circuit, ParallelSampler, run
 
-parallel_result = run("physical.magna", task="task.json", shots=1000, seed=7, workers=2)
+if __name__ == "__main__":
+    parallel_result = run("physical.magna", task="task.json", shots=1000, seed=7, workers=2)
 
-compiled = compile_circuit("physical.magna", task="task.json")
-with ParallelSampler(compiled, workers=2) as sampler:
-    reused_result = sampler.run(shots=1000, seed=7)
+    compiled = compile_circuit("physical.magna", task="task.json")
+    with ParallelSampler(compiled, workers=2) as sampler:
+        reused_result = sampler.run(shots=1000, seed=7)
+        next_result = sampler.run(shots=1000, seed=7, offset=1000)
 ```
 
 ```sh
@@ -163,12 +165,14 @@ magna run physical.magna --task task.json --shots 10000 --seed 7 --workers 4
 python scripts/run_task.py examples/bh2-T --shots 10000 --workers 4 --output result.json
 ```
 
-Use `ParallelSampler` inside `if __name__ == "__main__":` in scripts to reuse worker processes
-and their compiled task across repeated calls without paying startup and compilation time again.
+In scripts, put both `run(..., workers=2)` and `ParallelSampler` calls inside
+`if __name__ == "__main__":` so spawned processes can import the script safely.
+`ParallelSampler` reuses worker processes and their compiled task across calls.
 Each worker runs in its own Python process, so both pure-native tasks and tasks with Python decoders
 (including decoders using module-level caches) scale across CPU cores without modifying decoder code.
 Decoders passed to parallel workers must be loaded via `load_controllers` or defined at module top level
 so child processes can import them; local closures or lambdas are rejected before workers start.
+Workers check that file-backed decoder modules resolve to the same file and contents as in the parent.
 Memory scales roughly with the number of workers, and small runs may be slower than `workers=1`
 due to process startup.
 
@@ -178,5 +182,8 @@ The default `workers=1` preserves the serial random stream. For completed parall
 deterministic decoders, the same package version, environment and seed reproduce estimates,
 standard errors, weights, efficiency diagnostics and records across worker counts greater than one
 and across `progress_every` settings. Results with one worker need not match parallel results.
+`ParallelSampler` uses the indexed stream even with one worker. Draw `j` uses index `offset + j`
+starting at `j = 0`. To continue a sequence, keep the seed and advance the offset by the number of
+completed draws. Each call reports its starting offset and computes statistics for that call alone.
 Changing the version can change the seeded stream even when the physical distribution is unchanged,
 so compare versions through estimates and uncertainties, not individual draws.

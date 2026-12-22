@@ -28,9 +28,12 @@ Add `"max_seconds": 600`, for example, to bound the wall-clock time of a run.
 
 Integer limits must be nonnegative (`max_plans` and `max_queries` at least one);
 `max_seconds` is a positive number. Unknown option names are rejected.
-A running query is not interrupted, so a run can overshoot `max_seconds` by one query.
-With `workers > 1`, `max_queries` and `max_seconds` are enforced at chunk boundaries and inside each worker;
-concurrent in-flight chunks can overshoot `max_queries` before stopping, and completed prefix draws are retained as `partial_statistics`.
+CPU workers share one `max_queries` budget. The scheduler reserves queries before assigning work
+and returns unused reservations when a draw skips output queries. A tight budget can reduce parallelism.
+The `max_seconds` budget includes worker startup. Workers check it between queries and return completed
+draws in order. The parent allows up to one additional second for pending replies before terminating
+unresponsive workers. Only the contiguous prefix received before termination enters `partial_statistics`.
+The separate `ParallelSampler(timeout=...)` deadline raises `TimeoutError` and closes the pool.
 `max_queries` and `max_seconds` count from the start of each `run` call; when `run` also compiles,
 the count includes that preparation.
 

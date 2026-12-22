@@ -60,7 +60,7 @@ struct FileBatch {
     }
 
     // Lossless host-local binary snapshot for inter-process chunk merging.
-    std::string serialize() const {
+    std::string serialize(bool include_records = true) const {
         constexpr uint32_t magic = 0x4D474642U; // "MGFB"
         constexpr uint32_t version = 1U;
         std::string out;
@@ -133,9 +133,10 @@ struct FileBatch {
         write_eff(efficiency.weight_squares);
 
         // Sampled records
-        size_t nrec = records.size();
+        size_t nrec = include_records ? records.size() : 0;
         write(nrec);
-        for(const auto& row : records) {
+        for(size_t j = 0; j < nrec; j++) {
+            const auto& row = records[j];
             size_t len = row.size();
             write(len);
             for(int bit : row) {

@@ -57,11 +57,10 @@ def _read_json(value):
 
 def load_controllers(path):
     """Load explicitly authorized installed Python bindings, never circuit code."""
-    from .circuit_file import ControllerRegistry
+    from .circuit_file import ControllerRegistry, _module_identity
     data = _read_json(path)
     if data.get('schema_version', 1) != 1:
         raise ValueError('unsupported controller schema_version')
-    source_dir = str(Path(path).resolve().parent) if isinstance(path, (str, Path)) else None
     registry = ControllerRegistry()
     for name, spec in data.get('bindings', {}).items():
         module, sep, function = spec['import'].partition(':')
@@ -74,8 +73,7 @@ def load_controllers(path):
             raise ValueError(f'controller binding {name!r} cannot import {spec["import"]!r}: {exc}') from exc
         binding = registry.register(name, callback, version=spec['version'], config=spec.get('config', {}))
         object.__setattr__(binding, '_import_spec', spec['import'])
-        if source_dir is not None:
-            object.__setattr__(binding, '_search_paths', (source_dir,))
+        object.__setattr__(binding, '_import_identity', _module_identity(imported))
     return registry
 
 
@@ -306,6 +304,7 @@ class CompiledCircuit:
             self._execution.prepare()
         finally:
             state = self._sync_execution(details=True)
+        self._max_queries_per_draw = state['max_queries_per_draw']
         self._compilation = dict(status='complete', query_families=state['query_families'],
             compiler_diagnostics=state['compiler_diagnostics'],
             resource_summary=state['resource_summary'],
@@ -401,7 +400,7 @@ _RUN_COUNTERS = ('queries', 'compilations', 'kernel_seconds', 'compile_seconds',
 
 
 def _build_run_result(compiled, *, summary, shots, seed, workers, failures, preparation_failed,
-                      used_counters, total_seconds, sampling_seconds, startup_seconds=None):
+                      used_counters, total_seconds, sampling_seconds, startup_seconds=None, offset=None):
     summary = dict(summary)
     completed = summary.pop('completed')
     weights = _format_weight_summary(summary.pop('weights'), compiled.noise_schedule,
@@ -452,6 +451,8 @@ def _build_run_result(compiled, *, summary, shots, seed, workers, failures, prep
         sampled_records=[list(row) for row in records] if compiled.task['sample_records'] else None,
         **summary,
     )
+    if offset is not None:
+        result['offset'] = offset
     if failures:
         fields = ('estimates', 'standard_errors', 'estimates_scientific', 'standard_errors_scientific')
         result['partial_statistics'] = {k: result[k] for k in fields if k in result}
@@ -490,6 +491,13 @@ def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
             raise ValueError('this compiled circuit has not completed preparation; compile it again')
         baseline = compiled._execution.state(False)
         compiled._execution.begin_run()
+        try:
+            compiled._configure_execution()
+            if compiled._compilation['status'] == 'configuration_changed':
+                compiled._prepare_task()
+        except (ResourceLimit, MemoryError) as exc:
+            preparation_failed = True
+            failures.append(dict(phase='preparation', shot=None, type=type(exc).__name__, message=str(exc)))
     else:
         try:
             compiled = compile_circuit(circuit, task=task, options=options, controllers=controllers,
@@ -499,16 +507,14 @@ def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
             compiled = exc.compiled_task; preparation_failed = True
             failures.append(dict(phase='preparation', shot=None, type=type(exc).__name__, message=str(exc)))
     if not preparation_failed and workers > 1:
-        compiled._configure_execution()
-        if compiled._compilation['status'] == 'configuration_changed':
-            compiled._prepare_task()
         from .cpu_parallel import ParallelSampler
+        state = compiled._execution.state(False)
+        preparation = {name: state[name] - (baseline[name] if baseline else 0) for name in _RUN_COUNTERS}
         with ParallelSampler(compiled, workers=workers) as sampler:
             return sampler.run(shots=shots, seed=seed, progress_every=progress_every,
-                               _started=started, _include_compilation=(baseline is None))
+                               _started=started, _preparation=preparation)
     rng = Random(seed); batch = _native.make_file_batch()
     sampling_started = monotonic(); sampling_seconds = 0.; completed = 0
-    compiled._configure_execution()
     try:
         while not preparation_failed and completed < shots:
             count = min(progress_every or 4096, shots-completed)
@@ -533,6 +539,7 @@ def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
         shots=shots,
         seed=seed,
         workers=workers,
+        offset=0 if workers > 1 else None,
         failures=failures,
         preparation_failed=preparation_failed,
         used_counters=used,

@@ -77,7 +77,7 @@ Use the standard error of the quantity you care about.
 | Group | Fields |
 |---|---|
 | Identity | `schema_version`, `software_version`, `fingerprints` of circuit, task, controllers, options, sampling, ideal state and recovery |
-| Execution | `route` (`linear` or `nonlinear`), `method`, `seed`, `workers`, `sampling` configuration, `evaluation` (output mapping, target and recovery identity, metric convention) |
+| Execution | `route` (`linear` or `nonlinear`), `method`, `seed`, `workers`, `offset` for indexed CPU draws, `sampling` configuration, `evaluation` (output mapping, target and recovery identity, metric convention) |
 | Timing | `timings.compile_seconds`, `preparation_seconds` (reference compilation), `startup_seconds` (worker process startup and preparation when `workers > 1`), `sampling_seconds` (the draw loop), `query_seconds`, `decoder_seconds`, `support_seconds` |
 | Resources | `resources.compilation` with the prepared query families and `resource_summary`, and the configured `limits` |
 
@@ -106,3 +106,5 @@ Progress lines go to standard error, so standard output keeps only the summary, 
 Each line shows the completed count and the running kappa estimate, followed by a reminder that
 high kappa favours `--history-sampler exact_marginal`.
 In Python pass `progress_every=1000` to `run`.
+Parallel progress reports use the first N completed draws in index order at each requested
+interval, followed by the final count if the last interval is shorter.

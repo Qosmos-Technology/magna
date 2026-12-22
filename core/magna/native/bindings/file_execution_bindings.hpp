@@ -138,6 +138,7 @@ PyObject* file_execution_state(PyObject*, PyObject* args) {
         phase_set(out.p, "target_normalization", output_scalar(run.target_normalization));
         if(details) {
             // The per-draw counter sync omits these fixed names.
+            phase_set(out.p, "max_queries_per_draw", PyLong_FromSize_t(run.max_queries_per_draw()));
             Object targets(PyTuple_New(run.task.boundaries.target_records.size()));
             for(size_t j = 0; j < run.task.boundaries.target_records.size(); j++)
                 PyTuple_SET_ITEM(targets.p, j, PyUnicode_FromString(run.task.boundaries.target_records[j].c_str()));
@@ -448,6 +449,9 @@ PyObject* advance_file_batch_indexed(PyObject*, PyObject* args) {
         native_work([&]() {
             SignalCheck signals;
             for(size_t j = 0; j < count; j++) {
+                // A decoder may run before the first query. Do not start another
+                // draw once this worker's reservation or time has run out.
+                owner->run->context.check(owner->run->limits);
                 batch->add(owner->run->sample_indexed(seed, offset + uint64_t(j), hooks));
                 signals();
             }
@@ -456,11 +460,14 @@ PyObject* advance_file_batch_indexed(PyObject*, PyObject* args) {
         return PyLong_FromSize_t(batch->count());
     } catch(...) { return execution_error(); }
 }
-PyObject* export_file_batch(PyObject*, PyObject* cap) {
+PyObject* export_file_batch(PyObject*, PyObject* args) {
     try {
+        PyObject* cap;
+        int include_records = 1;
+        if(!PyArg_ParseTuple(args, "O|p", &cap, &include_records)) return nullptr;
         auto* batch = file_batch_handle(cap);
         if(!batch) return nullptr;
-        auto encoded = batch->serialize();
+        auto encoded = batch->serialize(include_records != 0);
         return PyBytes_FromStringAndSize(encoded.data(), Py_ssize_t(encoded.size()));
     } catch(...) { return execution_error(); }
 }
@@ -499,11 +506,19 @@ PyObject* advance_file_batch(PyObject*, PyObject* args) {
         return PyLong_FromSize_t(batch->count());
     } catch(...) { return execution_error(); }
 }
-PyObject* file_batch_efficiency(PyObject*, PyObject* cap) {
+PyObject* file_batch_efficiency(PyObject*, PyObject* args) {
     try {
+        PyObject* cap;
+        const char* prefix = nullptr;
+        Py_ssize_t length = 0;
+        if(!PyArg_ParseTuple(args, "O|y#", &cap, &prefix, &length)) return nullptr;
         auto* batch = file_batch_handle(cap);
         if(!batch) return nullptr;
-        return output_efficiency_summary(batch->efficiency);
+        // A progress checkpoint includes only a prefix of the next logical
+        // chunk. Never change the order of the final statistical reduction.
+        auto efficiency = batch->efficiency;
+        if(prefix) efficiency.merge(FileBatch::deserialize(prefix, size_t(length)).efficiency);
+        return output_efficiency_summary(efficiency);
     } catch(...) { return execution_error(); }
 }
 PyObject* file_batch_summary(PyObject*, PyObject* cap) {

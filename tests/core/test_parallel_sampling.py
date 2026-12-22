@@ -8,6 +8,7 @@ import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,13 +26,6 @@ from magna import (
     load_controllers,
     parse_circuit,
     run,
-)
-from magna.cpu_parallel import (
-    _chunk_size,
-    _compile_snapshot,
-    _make_chunks,
-    _plan_digest,
-    _snapshot,
 )
 from magna.file_api import main as cli_main
 
@@ -68,6 +62,14 @@ def slow_decoder(bits, config):
     return (int(bits[0]),)
 
 
+def counted_decoder(bits, config):
+    if mp.current_process().name == 'magna-cpu-0':
+        time.sleep(.002)
+    with open(config['log'], 'a') as log:
+        log.write('1\n')
+    return (0,)
+
+
 def _crash_worker(connection, worker_id, snapshot):
     os._exit(99)
 
@@ -99,6 +101,126 @@ def _assert_results_identical(test, first, second):
 
 
 class ParallelSamplingTests(unittest.TestCase):
+    def test_import_uses_original_module_and_rejects_changed_source(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            installed = root / 'installed'
+            installed.mkdir()
+            name = 'magna_test_dec'
+            self.addCleanup(sys.modules.pop, name, None)
+            module = installed / (name + '.py')
+            module.write_text('def decode(bits, config): return (0,)\n')
+            (root / module.name).write_text('def decode(bits, config): return (1,)\n')
+            spec = root / 'controllers.json'
+            spec.write_text(json.dumps({'bindings': {'d': {'version': '1', 'import': name + ':decode'}}}))
+            with patch.object(sys, 'path', [str(installed), *sys.path]):
+                registry = load_controllers(spec)
+            circuit = parse_circuit('M 0\nDETECTOR rec[-1]\nCONTROL[d] det[0] -> ctrl[0]\nCX ctrl[0] 1',
+                                    controllers=registry)
+            compiled = compile_circuit(circuit, task={'outputs': [1]}, ideal_state=parse_circuit('I 0'))
+            with self.subTest('shadowed'):
+                self.assertEqual(run(compiled, shots=4, workers=2)['estimates']['error'], 0)
+            module.write_text('def decode(bits, config): return (1,)  # edited\n')
+            with self.assertRaisesRegex((RuntimeError, ValueError), 'decoder module'):
+                run(compiled, shots=4, workers=2)
+
+    def test_query_budget_limits_actual_work_and_retains_prefix(self):
+        for limit in (5, 15, 16):
+            with self.subTest(limit=limit):
+                result = run(parse_circuit('I 0'), shots=16, workers=4, options={'max_queries': limit})
+                self.assertEqual(result['completed'], limit)
+                self.assertEqual(result['resources']['queries'], limit)
+                self.assertEqual(result['status'], 'complete' if limit == 16 else 'failed')
+                if limit < 16:
+                    self.assertIn(f'max_queries = {limit}', result['failures'][0]['message'])
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / 'calls'
+            registry = ControllerRegistry()
+            registry.register('d', counted_decoder, version='1', config={'log': str(log)})
+            circuit = parse_circuit('H 0\nM 0\nDETECTOR rec[-1]\nCONTROL[d] det[0] -> ctrl[0]\nCX ctrl[0] 1',
+                                    controllers=registry)
+            result = run(circuit, shots=1024, workers=2, options={'max_queries': 128})
+            self.assertEqual(result['completed'], 64)
+            self.assertEqual(result['resources']['queries'], 128)
+            self.assertEqual(len(log.read_text().splitlines()), 64)
+
+    def test_query_reservation_releases_unused_output_queries(self):
+        circuit = parse_circuit('X 0\nM 0\nDETECTOR rec[-1]\nPOSTSELECT det[0]')
+        result = run(circuit, shots=80, workers=3, ideal_state=parse_circuit('I 0'),
+                     task={'observables': [[0, 1]]}, options={'max_queries': 80})
+        self.assertEqual((result['status'], result['resources']['queries']), ('complete', 80))
+
+    def test_time_budget_covers_startup_and_preserves_partial_chunk(self):
+        compiled = compile_circuit(parse_circuit('I 0'), options={'max_seconds': .1})
+        before = {p.pid for p in mp.active_children()}
+        with self.subTest('startup'), patch('magna.cpu_parallel._worker_main', _hang_worker):
+            with ParallelSampler(compiled, workers=2, timeout=2) as pool:
+                r = pool.run(16)
+                self.assertEqual(r['failures'][0]['type'], 'ResourceLimit')
+                self.assertEqual(r['completed'], 0)
+                self.assertFalse(pool._closed)
+                self.assertEqual(before, {p.pid for p in mp.active_children()})
+        compiled = compile_circuit(self._decoder_task(slow_decoder, config={'sleep': .04})._source_circuit,
+                                   task={'outputs': [0], 'sample_records': [0]}, options={'max_seconds': .6})
+        with ParallelSampler(compiled, workers=2, timeout=8) as pool:
+            pool.run(2)
+            r = pool.run(1024)
+            self.assertEqual(r['status'], 'failed')
+            self.assertGreater(r['completed'], 0)
+            self.assertLess(r['completed'], 64)
+            self.assertEqual(len(r['sampled_records']), r['completed'])
+            self.assertEqual(r['failures'][0]['shot'], r['completed'])
+            self.assertIsNotNone(r['partial_statistics']['estimates'])
+
+    def test_reconfigured_preparation_failure_is_reported(self):
+        compiled = compile_circuit(parse_circuit('H 0\nT 0\nH 0\nM 0'))
+        compiled.options['max_path_bits'] = 0
+        r = run(compiled, shots=8, workers=2)
+        self.assertEqual((r['status'], r['completed'], r['failed'], r['not_attempted']), ('failed', 0, 0, 8))
+        self.assertEqual(r['failures'][0]['phase'], 'preparation')
+        self.assertEqual(r['failures'][0]['type'], 'ResourceLimit')
+        serial = run(compiled, shots=8)
+        for field in ('status', 'completed', 'failed', 'not_attempted', 'failures'):
+            self.assertEqual(serial[field], r[field])
+        del compiled.options['max_path_bits']
+        self.assertEqual(run(compiled, workers=2)['status'], 'complete')
+
+    def test_progress_exact_prefix_and_offset(self):
+        compiled = self._native_task(importance=True, observables=True, sample_records=True)
+        with ParallelSampler(compiled, workers=2, timeout=20) as p:
+            ref = p.run(shots=80, offset=11, seed=42)
+            with redirect_stderr(StringIO()) as stream:
+                r = p.run(shots=80, offset=11, seed=42, progress_every=3)
+            _assert_results_identical(self, ref, r)
+            counts = [int(n) for n in re.findall(r'\[(\d+)/80\]', stream.getvalue())]
+            with self.subTest('progress'):
+                self.assertEqual(counts, [*range(3, 80, 3), 80])
+            self.assertEqual(r['offset'], 11)
+            prefix = p.run(3, seed=42, offset=11)
+            if prefix['efficiency']['kappa'] is not None:
+                self.assertIn(f"kappa={prefix['efficiency']['kappa']:.6g}", stream.getvalue().splitlines()[0])
+            first = p.run(24, seed=42, offset=11)
+            rest = p.run(56, seed=42, offset=35)
+            self.assertEqual(r['sampled_records'], first['sampled_records'] + rest['sampled_records'])
+
+    def test_benchmark_rejects_partial_results_and_empty_partitions(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / 'c.magna').write_text('I 0')
+            (root / 'task.json').write_text('{}')
+            for shots, options, message in ((16, {'max_queries': 1}, 'failed'), (1, {}, 'workers'),
+                                            (16, {'invalid': 1}, 'invalid')):
+                with self.subTest(shots=shots, options=options):
+                    (root / 'run.json').write_text(json.dumps(dict(circuit='c.magna', task='task.json',
+                                                                   options=options)))
+                    proc = subprocess.run([sys.executable, str(ROOT / 'scripts/benchmark_parallel_sampling.py'),
+                                           str(root), '--workers', '2', '--shots', str(shots),
+                                           '--warmup', '1', '--repeats', '1'],
+                                          capture_output=True, text=True, timeout=8)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(message, proc.stderr)
+                    self.assertNotIn('parity=', proc.stdout)
+
     def _native_task(self, *, importance=False, observables=False, sample_records=False):
         text = (
             'H 0\nT 0\nH 1\nCX 0 1\n'

@@ -77,6 +77,15 @@ def _controller_error(message, source):
     return ValueError(message if source is None else f"{source}: {message}")
 
 
+def _module_identity(module):
+    """Pin the actual decoder file, independently of the declared version."""
+    filename = getattr(module, '__file__', None)
+    if not filename:
+        return None
+    path = Path(filename).resolve()
+    return str(path), sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
 @dataclass(frozen=True)
 class ControllerBinding:
     name: str
@@ -84,7 +93,7 @@ class ControllerBinding:
     callback: object = field(repr=False, compare=False)
     config: object = field(default_factory=dict)
     _import_spec: str | None = field(default=None, init=False, repr=False, compare=False)
-    _search_paths: tuple = field(default=(), init=False, repr=False, compare=False)
+    _import_identity: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.name in _BUILTIN_CONTROLS or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", self.name):
@@ -133,8 +142,7 @@ class ControllerRegistry:
                                    config=json.loads(binding._config_json))
             if binding._import_spec is not None:
                 object.__setattr__(copied, '_import_spec', binding._import_spec)
-            if binding._search_paths:
-                object.__setattr__(copied, '_search_paths', binding._search_paths)
+                object.__setattr__(copied, '_import_identity', binding._import_identity)
 
     def register(self, name, callback, *, version, config=None):
         if name in self._bindings:

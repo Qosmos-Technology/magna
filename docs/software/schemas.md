@@ -49,6 +49,7 @@ The enumeration result and the `magna validate` report carry the same version.
 | `status` | `complete` or `failed` |
 | `requested`, `completed`, `failed`, `not_attempted` | Shot counts |
 | `seed`, `workers`, `route`, `method`, `history_sampler` | Execution identity; `route` is `linear` or `nonlinear` |
+| `offset` | Starting draw index for indexed CPU sampling, including `ParallelSampler` with one worker |
 | `estimates` | `acceptance`, `error`, `conditional_error`, `moments` |
 | `standard_errors` | Standard errors of the same fields; `null` with fewer than two draws |
 | `estimates_scientific`, `standard_errors_scientific` | The same values as `{"mantissa", "exponent2"}` objects |
@@ -61,7 +62,7 @@ The enumeration result and the `magna validate` report carry the same version.
 | `normalization`, `uncertainty` | Text describing the estimator conventions |
 | `fingerprints` | Hashes of `circuit`, `task`, `controllers`, `options`, `sampling`, `ideal_state`, `recovery` |
 | `timings` | `total_seconds`, `compile_seconds`, `preparation_seconds`, `sampling_seconds`, `query_seconds`, `decoder_seconds`, `support_seconds` (plus `startup_seconds` for parallel runs) |
-| `resources` | `queries`, `compilations`, configured `limits` and the `compilation` report |
+| `resources` | `queries`, `compilations`, configured `limits` and the `compilation` report. When present, `discarded_queries` counts additional queries reported by chunks beyond a failure |
 | `failures` | List of `{phase, shot, type, message}` |
 | `sampled_records` | Per-draw values of the task's `sample_records`, or `null` |
 
