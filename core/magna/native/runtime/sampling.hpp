@@ -14,8 +14,7 @@ inline Scalar file_integer_scalar(const Integer& value) {
     return s;
 }
 
-template <class Rng>
-inline bool file_exact_bernoulli(const Scalar& numerator, const Scalar& denominator, Rng& rng) {
+template <class Rng> bool file_exact_bernoulli(const Scalar& numerator, const Scalar& denominator, Rng& rng) {
     const Scalar minus_one(-1);
     if(real_sign(denominator) <= 0 || real_sign(numerator) < 0 || real_sign(denominator + numerator * minus_one) < 0)
         throw std::invalid_argument("invalid exact Bernoulli probability");
@@ -96,7 +95,7 @@ inline Bits sample_boundary_with(const std::vector<std::pair<Scalar, Ket>>& term
 }
 inline Bits sample_boundary(const std::vector<std::pair<Scalar, Ket>>& terms, size_t width, uint64_t seed,
         Scalar* selected_mass = nullptr) {
-    std::mt19937_64 rng(seed);
+    Mt19937_64 rng(seed);
     return sample_boundary_with(terms, width, rng, selected_mass);
 }
 struct FileOnlineMoment {

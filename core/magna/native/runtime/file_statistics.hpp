@@ -48,11 +48,14 @@ inline HistoryContribution history_contribution(const Scalar& mass,
         result.weight = scaled_real_ratio(*n, *d);
     }
     result.noise_weight = result.weight;
+    // scaled_real_ratio rounds the exact real ratio, so a unit weight needs no multiplication.
+    const bool unit = weight.n == weight.d;
     for(const auto& value : numerators) {
         std::optional<ScientificValue> ratio;
         if(value) {
             if(value->zero()) ratio = ScientificValue{0, 0};
             else if(value->power == mass.power && value->c == mass.c) ratio = result.weight;
+            else if(unit) ratio = scaled_real_ratio(*value, mass);
             else {
                 prepare();
                 ratio = scaled_real_ratio(*value * (*n), mass * (*d));
@@ -142,6 +145,9 @@ struct ScientificAccumulator {
     // parallel chunk batches so workers=1 keeps identical serial arithmetic.
     bool use_qr = false;
     ScientificMoments pair_qr;
+    // Storage reused by add(); it carries nothing from one row to the next.
+    std::vector<std::optional<int64_t>> next_top;
+    std::vector<int64_t> next_scales;
     static long double rescale(long double value, int64_t shift) {
         return shift == 0 ? value : shift < std::numeric_limits<int>::min() ? 0 : std::ldexp(value, int(shift));
     }
@@ -172,8 +178,9 @@ struct ScientificAccumulator {
         if(!row[0]) throw std::invalid_argument("acceptance contribution required");
         for(size_t j = 2; j < row.size(); j++)
             if(!row[j]) throw std::invalid_argument("moment contribution required");
-        auto next_top = count ? top : std::vector<std::optional<int64_t>>(row.size());
-        std::vector<int64_t> next_scales(row.size(), 0);
+        if(count) next_top.assign(top.begin(), top.end());
+        else next_top.assign(row.size(), std::nullopt);
+        next_scales.assign(row.size(), 0);
         for(size_t j = 0; j < row.size(); j++) {
             if(row[j] && row[j]->first)
                 next_top[j] = next_top[j] ? std::max(*next_top[j], row[j]->second) : row[j]->second;
@@ -207,8 +214,8 @@ struct ScientificAccumulator {
             }
             pair_qr.merge(one);
         }
-        top = std::move(next_top);
-        scales = std::move(next_scales);
+        top.swap(next_top);
+        scales.swap(next_scales);
         count++;
     }
     void merge(ScientificAccumulator other) {
@@ -220,8 +227,8 @@ struct ScientificAccumulator {
         }
         if(other.top.size() != top.size()) throw std::invalid_argument("inconsistent scientific columns");
         if(other.stats.has_error != stats.has_error) throw std::invalid_argument("inconsistent error metric presence");
-        std::vector<std::optional<int64_t>> next_top(top.size());
-        std::vector<int64_t> next_scales(top.size(), 0);
+        next_top.resize(top.size());
+        next_scales.assign(top.size(), 0);
         for(size_t j = 0; j < top.size(); j++) {
             if(top[j] && other.top[j]) next_top[j] = std::max(*top[j], *other.top[j]);
             else next_top[j] = top[j] ? top[j] : other.top[j];
@@ -231,8 +238,8 @@ struct ScientificAccumulator {
         rescale_stats(other.stats, other.scales, next_scales);
         stats.merge(other.stats);
         if(use_qr) pair_qr.merge(other.pair_qr);
-        top = std::move(next_top);
-        scales = std::move(next_scales);
+        top.swap(next_top);
+        scales.swap(next_scales);
         count += other.count;
     }
     ScientificSummary summary() const {

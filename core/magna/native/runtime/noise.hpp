@@ -342,7 +342,7 @@ inline FileNoiseDraw draw_noise_with(
     return out;
 }
 inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool sparse, bool skip_conditional = false) {
-    std::mt19937_64 rng(seed);
+    Mt19937_64 rng(seed);
     return draw_noise_with(plan, rng, sparse, skip_conditional);
 }
 

@@ -12,13 +12,17 @@ struct FileBatch {
     WeightAccumulator weights;
     HistoryEfficiency efficiency;
     std::vector<std::vector<int>> records;
+    // Storage reused by add(); it carries nothing from one draw to the next.
+    std::vector<std::optional<ScientificValue>> row;
 
     explicit FileBatch(bool use_qr = false) { values.use_qr = use_qr; }
     size_t count() const { return values.count; }
 
     void add(const HistoryResult& result) {
-        auto contribution = result.contribution();
-        std::vector<std::optional<ScientificValue>> row;
+        HistoryContribution computed;
+        const auto& contribution =
+                result.unit_contribution ? *result.unit_contribution : (computed = result.contribution());
+        row.clear();
         row.reserve(contribution.values.size());
         for(const auto& value : contribution.values) row.push_back(value.scientific);
         // Every check precedes the first update, so a failed draw leaves the batch consistent.
