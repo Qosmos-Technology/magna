@@ -221,6 +221,42 @@ class ParallelSamplingTests(unittest.TestCase):
                     self.assertIn(message, proc.stderr)
                     self.assertNotIn('parity=', proc.stdout)
 
+    def test_benchmark_reports_cold_and_steady_runs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'report.json'
+            subprocess.run([sys.executable, str(ROOT / 'scripts/benchmark_parallel_sampling.py'),
+                            str(ROOT / 'examples/bh2-T'), '--workers', '2', '--shots', '35',
+                            '--warmup', '3', '--repeats', '2', '--output', str(output)],
+                           check=True, timeout=60, capture_output=True, text=True)
+            task = json.loads(output.read_text())['tasks'][0]
+            row, = task['rows']
+            for group in (task['serial'], row['parallel'], row['naive']):
+                self.assertGreater(group['startup_seconds'], 0)
+                self.assertGreater(group['end_to_end_seconds'], group['startup_seconds'])
+                self.assertEqual(len(group['runs']), 2)
+                for result in group['runs']:
+                    self.assertEqual(result['completed'], 35)
+                    self.assertGreater(result['queries'], 0)
+                    self.assertIn('cpu_seconds', result)
+                    self.assertIn('rss_kib', result)
+            self.assertEqual(row['ratio_vs_naive'], row['naive_seconds'] / row['parallel_seconds'])
+
+    def test_indexed_draws_match_with_and_without_frame_reuse(self):
+        from tests.support import native_testing
+        testing = native_testing.load()
+        for importance in (False, True):
+            results = []
+            for budget in (0, 16 << 20):
+                compiled = self._native_task(importance=importance, observables=True)
+                compiled._configure_execution()
+                handle = compiled._execution.handle
+                testing.frame_table(handle, budget)
+                batch = _native.make_file_batch(True)
+                _native.advance_file_batch_indexed(handle, batch, 42, 0, 256)
+                self.assertEqual(testing.frame_table(handle, None)[1] > 0, bool(budget))
+                results.append((_native.file_batch_summary(batch), _native.file_execution_counters(handle)['queries']))
+            self.assertEqual(results[0], results[1])
+
     def _native_task(self, *, importance=False, observables=False, sample_records=False):
         text = (
             'H 0\nT 0\nH 1\nCX 0 1\n'

@@ -1,11 +1,14 @@
-"""Compare ParallelSampler against serial and naive multiprocessing baselines.
+"""Compare serial, independent processes and ParallelSampler on the same task.
 
-Follows the steady-state methodology used to evaluate PR #1:
-- Each worker process prepares the task and warms up before timing begins.
-- Naive baseline spawns N independent processes, each calling run(..., workers=1)
-  on 1/N of the total shots from distinct seeds, released together after warmup.
-- ParallelSampler reuses one persistent worker pool across warmup and repeats,
-  reporting both one-time startup_seconds and steady-state sampling_seconds.
+Startup includes spawning, imports and task preparation. End-to-end time runs
+from fresh process launch through the first full result, excluding teardown.
+After that cold run, both parallel modes keep their workers, perform an equal
+total warmup and time each repeat from dispatch through the last reply.
+
+CPU seconds and post-run resident memory sum all sampling processes and the
+pool coordinator (excluding this benchmark harness). Linux uses /proc and
+reports proportional memory as well. Other platforms can install psutil for
+CPU and RSS. Unavailable metrics are null. Snapshots are not peak measurements.
 """
 import argparse
 import json
@@ -17,17 +20,16 @@ import platform
 import statistics
 import sys
 from time import perf_counter
-
-try:
-    import resource
-except ImportError:
-    resource = None
+import traceback
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / 'core') not in sys.path:
     sys.path.insert(0, str(ROOT / 'core'))
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+STATISTICS = ('estimates', 'standard_errors', 'estimates_scientific', 'standard_errors_scientific',
+              'weights', 'efficiency')
 
 
 def _set_single_thread_env():
@@ -52,20 +54,6 @@ def _load_task(directory):
     ), config
 
 
-def _cpu_seconds():
-    if resource is None:
-        return 0.0
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_utime + usage.ru_stime
-
-
-def _rss_kib():
-    if resource is None:
-        return None
-    val = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return int(val // 1024) if sys.platform == 'darwin' else int(val)
-
-
 def _checked(result):
     if result['status'] != 'complete' or result['completed'] != result['requested']:
         raise RuntimeError(f"sampling failed after {result['completed']}/{result['requested']} draws: "
@@ -82,38 +70,126 @@ def _receive_all(connections):
         for connection in wait(pending):
             pending.remove(connection)
             try:
-                results.append(connection.recv())
+                reply = connection.recv()
             except (EOFError, OSError) as exc:
                 raise RuntimeError('benchmark worker exited before returning its result') from exc
+            if isinstance(reply, dict) and 'error' in reply:
+                raise RuntimeError(f"benchmark worker failed:\n{reply['error']}")
+            results.append(reply)
     return results
 
 
-def _run_processes(target, assignments, *, synchronize=False):
+def _worker(directory, pool_workers, connection):
+    pool = None
+    try:
+        from magna import ParallelSampler, run
+        compiled, _ = _load_task(directory)
+        if pool_workers:
+            pool = ParallelSampler(compiled, workers=pool_workers)
+        connection.send('ready')
+        while (command := connection.recv()) is not None:
+            shots, seed = command
+            result = _checked(pool.run(shots=shots, seed=seed) if pool else
+                              run(compiled, shots=shots, seed=seed, workers=1))
+            summary = {key: result.get(key) for key in STATISTICS}
+            connection.send(dict(completed=result['completed'], queries=result['resources']['queries'],
+                                 startup=result['timings'].get('startup_seconds', 0.), summary=summary,
+                                 children=[p.pid for p in mp.active_children()] if pool else []))
+    except Exception:
+        connection.send(dict(error=traceback.format_exc()))
+    finally:
+        if pool:
+            pool.close()
+        connection.close()
+
+
+def _usage(pids):
+    """Read cumulative CPU and resident memory while all workers are idle."""
+    cpu = rss = pss = 0
+    try:
+        if sys.platform.startswith('linux'):
+            for pid in pids:
+                proc = Path('/proc') / str(pid)
+                fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+                cpu += int(fields[11]) + int(fields[12])
+                rss += int(fields[21])
+                if pss is not None:
+                    try:
+                        lines = (proc / 'smaps_rollup').read_text().splitlines()
+                        pss += next(int(line.split()[1]) for line in lines if line.startswith('Pss:'))
+                    except (OSError, StopIteration):
+                        pss = None
+            return cpu / os.sysconf('SC_CLK_TCK'), rss * os.sysconf('SC_PAGE_SIZE') // 1024, pss
+        import psutil
+        for pid in pids:
+            process = psutil.Process(pid)
+            times = process.cpu_times()
+            cpu += times.user + times.system
+            rss += process.memory_info().rss
+        return cpu, rss // 1024, None
+    except (ImportError, OSError):
+        return None, None, None
+
+
+def _measure(directory, mode, workers, args):
     ctx = mp.get_context('spawn')
     processes, connections = [], []
+    count = workers if mode == 'naive' else 1
+    pool_workers = workers if mode == 'parallel' else 0
+
+    def sample(shots, seed):
+        q, rem = divmod(shots, count)
+        start = perf_counter()
+        for i, connection in enumerate(connections):
+            connection.send((q + (i < rem), seed + i * 997))
+        parts = _receive_all(connections)
+        elapsed = perf_counter() - start
+        completed = sum(p['completed'] for p in parts)
+        if completed != shots:
+            raise RuntimeError(f'{mode} completed {completed} of {shots} draws')
+        return parts, dict(seed=seed, sampling_seconds=elapsed, completed=completed,
+                           queries=sum(p['queries'] for p in parts))
+
+    started = perf_counter()
     try:
-        for args in assignments:
+        for _ in range(count):
             parent, child = ctx.Pipe()
             connections.append(parent)
-            process = ctx.Process(target=target, args=(*args, child))
+            process = ctx.Process(target=_worker, args=(str(directory), pool_workers, child))
             try:
                 process.start()
                 processes.append(process)
             finally:
                 child.close()
-        if synchronize:
-            _receive_all(connections)
-        start = perf_counter()
-        if synchronize:
-            for connection in connections:
-                connection.send('start')
-        results = _receive_all(connections)
-        wall = perf_counter() - start
+        _receive_all(connections)
+        startup = perf_counter() - started
+        parts, cold = sample(args.shots, args.seed + 2_000_000)
+        end_to_end = perf_counter() - started
+        # ParallelSampler creates workers lazily inside the first run.
+        startup += parts[0]['startup']
+        pids = [p.pid for p in processes] + parts[0]['children']
+        if pool_workers and len(parts[0]['children']) != pool_workers:
+            raise RuntimeError('too few sampling chunks for the requested workers, increase --shots')
+        if args.warmup:
+            sample(args.warmup * workers, args.seed + 1_000_000)
+        runs = []
+        for repeat in range(args.repeats):
+            before, _, _ = _usage(pids)
+            parts, run = sample(args.shots, args.seed + repeat)
+            after, rss, pss = _usage(pids)
+            cpu = None if before is None or after is None else round(after - before, 6)
+            run.update(cpu_seconds=cpu, rss_kib=rss, pss_kib=pss)
+            if pool_workers:
+                run.update(parts[0]['summary'])
+            runs.append(run)
+        for connection in connections:
+            connection.send(None)
         for process in processes:
             process.join()
             if process.exitcode:
                 raise RuntimeError(f'benchmark worker exited with code {process.exitcode}')
-        return results, wall
+        return dict(startup_seconds=startup, end_to_end_seconds=end_to_end,
+                    cold_queries=cold['queries'], runs=runs)
     finally:
         for connection in connections:
             connection.close()
@@ -124,97 +200,18 @@ def _run_processes(target, assignments, *, synchronize=False):
             process.close()
 
 
-def _naive_worker(directory, shots, warmup, seed, connection):
-    _set_single_thread_env()
-    from magna import run
-    t0 = perf_counter()
-    compiled, _ = _load_task(directory)
-    if warmup:
-        _checked(run(compiled, shots=warmup, seed=seed + 1_000_000, workers=1))
-    startup = perf_counter() - t0
-    connection.send('ready')
-    connection.recv()
-    cpu0 = _cpu_seconds()
-    s0 = perf_counter()
-    res = _checked(run(compiled, shots=shots, seed=seed, workers=1))
-    elapsed = perf_counter() - s0
-    cpu = _cpu_seconds() - cpu0
-    connection.send(dict(
-        completed=res['completed'],
-        queries=res['resources']['queries'],
-        startup_seconds=startup,
-        sampling_seconds=elapsed,
-        cpu_seconds=cpu,
-        rss_kib=_rss_kib(),
-    ))
+def _median(group, key):
+    values = [r[key] for r in group['runs']]
+    return None if None in values else statistics.median(values)
 
 
-def _run_naive(directory, workers, shots, warmup, seed):
-    q, rem = divmod(shots, workers)
-    assignments = [(str(directory), q + (i < rem), warmup, seed + i * 997) for i in range(workers)]
-    parts, wall = _run_processes(_naive_worker, assignments, synchronize=True)
-    return dict(
-        sampling_seconds=wall,
-        cpu_seconds=sum(p['cpu_seconds'] for p in parts),
-        queries=sum(p['queries'] for p in parts),
-        completed=sum(p['completed'] for p in parts),
-        peak_rss_sum_kib=sum(p['rss_kib'] for p in parts if p['rss_kib'] is not None),
-    )
-
-
-def _run_parallel_in_subprocess(directory, workers, shots, warmup, repeats, base_seed, connection):
-    _set_single_thread_env()
-    from magna import ParallelSampler, run
-    compiled, _ = _load_task(directory)
-    if workers == 1:
-        if warmup:
-            _checked(run(compiled, shots=warmup, seed=base_seed + 1_000_000, workers=1))
-        results = []
-        for r in range(repeats):
-            cpu0 = _cpu_seconds()
-            t0 = perf_counter()
-            res = _checked(run(compiled, shots=shots, seed=base_seed + r, workers=1))
-            results.append(dict(
-                startup_seconds=0.0,
-                sampling_seconds=perf_counter() - t0,
-                cpu_seconds=_cpu_seconds() - cpu0,
-                queries=res['resources']['queries'],
-                completed=res['completed'],
-                estimates=res['estimates'],
-                standard_errors=res['standard_errors'],
-            ))
-        connection.send(dict(runs=results, parent_rss_kib=_rss_kib()))
-        return
-
-    with ParallelSampler(compiled, workers=workers) as pool:
-        warm = _checked(pool.run(shots=max(workers, warmup), seed=base_seed + 1_000_000))
-        startup = warm['timings']['startup_seconds']
-        results = []
-        for r in range(repeats):
-            t0 = perf_counter()
-            res = _checked(pool.run(shots=shots, seed=base_seed + r))
-            results.append(dict(
-                startup_seconds=startup if r == 0 else 0.0,
-                sampling_seconds=perf_counter() - t0,
-                reported_sampling_seconds=res['timings']['sampling_seconds'],
-                queries=res['resources']['queries'],
-                completed=res['completed'],
-                estimates=res['estimates'],
-                standard_errors=res['standard_errors'],
-            ))
-        rss_parent = _rss_kib()
-    # Child CPU time is captured via RUSAGE_CHILDREN after workers exit.
-    child_cpu = 0.0
-    if resource is not None:
-        c = resource.getrusage(resource.RUSAGE_CHILDREN)
-        child_cpu = c.ru_utime + c.ru_stime
-    connection.send(dict(runs=results, parent_rss_kib=rss_parent, total_child_cpu_seconds=child_cpu))
-
-
-def _run_parallel_group(directory, workers, shots, warmup, repeats, base_seed):
-    assignments = [(str(directory), workers, shots, warmup, repeats, base_seed)]
-    results, _ = _run_processes(_run_parallel_in_subprocess, assignments)
-    return results[0]
+def _print_group(name, workers, group, shots):
+    seconds = _median(group, 'sampling_seconds')
+    print(f"  {name:8} {workers:2d}: {seconds:.4f}s ({shots/seconds:,.0f} draws/s), "
+          f"startup {group['startup_seconds']:.3f}s, cold total {group['end_to_end_seconds']:.3f}s, "
+          f"CPU s {_median(group, 'cpu_seconds')}, RSS KiB {_median(group, 'rss_kib')}, "
+          f"PSS KiB {_median(group, 'pss_kib')}", flush=True)
+    return seconds
 
 
 def main():
@@ -222,7 +219,7 @@ def main():
     parser.add_argument('directories', type=Path, nargs='+')
     parser.add_argument('--workers', type=int, nargs='+', default=[1, 2, 4, 8])
     parser.add_argument('--shots', type=int, default=131072)
-    parser.add_argument('--warmup', type=int, default=4096)
+    parser.add_argument('--warmup', type=int, default=4096, help='additional warmup draws per worker')
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--seed', type=int, default=20261221)
     parser.add_argument('--skip-naive', action='store_true')
@@ -233,59 +230,43 @@ def main():
     if any(w < 1 or w > args.shots for w in args.workers):
         parser.error('workers must be positive and cannot exceed shots')
 
+    _set_single_thread_env()
     report = dict(
         environment=dict(python=sys.version, platform=platform.platform(),
                          machine=platform.machine(), logical_cpus=os.cpu_count()),
-        shots=args.shots, warmup=args.warmup, repeats=args.repeats,
+        shots=args.shots, warmup=args.warmup, repeats=args.repeats, seed=args.seed,
         workers=args.workers, tasks=[],
     )
     for directory in args.directories:
         directory = directory.resolve()
         print(f'\n=== {directory.name} (shots={args.shots}, repeats={args.repeats}) ===', flush=True)
-        serial_data = _run_parallel_group(directory, 1, args.shots, args.warmup, args.repeats, args.seed)
-        t1 = statistics.median(r['sampling_seconds'] for r in serial_data['runs'])
-        cpu1 = statistics.median(r['cpu_seconds'] for r in serial_data['runs'])
-        print(f'  1 worker (serial): {t1:.4f}s (CPU {cpu1:.2f}s)', flush=True)
-        task_entry = dict(task=directory.name, serial_seconds=t1, serial_cpu_seconds=cpu1, rows=[])
-        ref_by_seed = {}
+        serial = _measure(directory, 'serial', 1, args)
+        t1 = _print_group('serial', 1, serial, args.shots)
+        task = dict(task=directory.name, serial=serial, serial_seconds=t1, rows=[])
+        reference = None
         for w in args.workers:
             if w == 1:
                 continue
-            par = _run_parallel_group(directory, w, args.shots, args.warmup, args.repeats, args.seed)
-            t_par = statistics.median(r['sampling_seconds'] for r in par['runs'])
-            startup = par['runs'][0]['startup_seconds']
-            # Verify exact cross-worker reproducibility across all tested worker counts > 1.
-            for r_idx, r in enumerate(par['runs']):
-                pair = r['estimates'], r['standard_errors']
-                if r_idx not in ref_by_seed:
-                    ref_by_seed[r_idx] = pair
-                elif ref_by_seed[r_idx] != pair:
-                    raise RuntimeError(f'reproducibility mismatch at workers={w}, repeat={r_idx}')
-            row = dict(
-                workers=w,
-                parallel_seconds=t_par,
-                parallel_speedup=t1 / t_par,
-                startup_seconds=startup,
-            )
             if not args.skip_naive:
-                naive_runs = [_run_naive(directory, w, args.shots, args.warmup, args.seed + r)
-                              for r in range(args.repeats)]
-                t_naive = statistics.median(r['sampling_seconds'] for r in naive_runs)
-                cpu_naive = statistics.median(r['cpu_seconds'] for r in naive_runs)
-                row.update(
-                    naive_seconds=t_naive,
-                    naive_speedup=t1 / t_naive,
-                    ratio_vs_naive=t_naive / t_par,
-                    naive_cpu_seconds=cpu_naive,
-                )
-                print(f'  {w:2d} workers: ParallelSampler={t_par:.4f}s ({t1/t_par:.2f}x, startup {startup:.2f}s) '
-                      f'| Naive={t_naive:.4f}s ({t1/t_naive:.2f}x) '
-                      f'| parity={t_naive/t_par*100:.1f}%', flush=True)
+                naive = _measure(directory, 'naive', w, args)
+                baseline = _print_group('naive', w, naive, args.shots)
+            parallel = _measure(directory, 'parallel', w, args)
+            seconds = _print_group('parallel', w, parallel, args.shots)
+            if reference is not None:
+                for run in parallel['runs']:
+                    for key in (*STATISTICS, 'queries'):
+                        if reference[run['seed']][key] != run[key]:
+                            raise RuntimeError(f"mismatch in {key} at workers={w}, seed={run['seed']}")
             else:
-                print(f'  {w:2d} workers: ParallelSampler={t_par:.4f}s ({t1/t_par:.2f}x, startup {startup:.2f}s)',
-                      flush=True)
-            task_entry['rows'].append(row)
-        report['tasks'].append(task_entry)
+                reference = {r['seed']: r for r in parallel['runs']}
+            row = dict(workers=w, parallel=parallel, parallel_seconds=seconds,
+                       parallel_speedup=t1 / seconds, startup_seconds=parallel['startup_seconds'])
+            if not args.skip_naive:
+                row.update(naive=naive, naive_seconds=baseline, naive_speedup=t1 / baseline,
+                           ratio_vs_naive=baseline / seconds)
+                print(f'  speedup={t1/seconds:.2f}x, parity={baseline/seconds:.1%}', flush=True)
+            task['rows'].append(row)
+        report['tasks'].append(task)
 
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

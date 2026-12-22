@@ -8,7 +8,6 @@ Notable changes to magna, newest first.
 ### Added
 
 - Sampling can now use multiple CPU cores with `workers=N` in Python, `ParallelSampler`, or `--workers N` on the command line.
-- Parallel runs verify decoder files, share one query budget and report the starting draw index.
 - The CUDA sampler runs tasks with decoder calls, using the default `affine_support` history sampler.
 - An experimental `magna.cuda_multi.MultiGpuCudaSampler` divides a sampling run among several GPUs on one host.
 - An experimental CUDA sampler, `magna.cuda_sampler.CudaSampler`, runs physical and importance sampling
