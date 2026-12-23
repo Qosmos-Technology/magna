@@ -81,21 +81,20 @@ def _snapshot_controllers(circuit):
         binding = circuit.controllers.resolve(name)
         if binding._import_spec is not None:
             module_name = binding._import_spec.partition(':')[0]
-            if _module_identity(sys.modules.get(module_name)) != binding._import_identity:
-                raise ValueError(f'decoder module {module_name!r} changed since load_controllers()')
-            entries.append(('import', binding.name, binding.version, binding._config_json,
-                            binding._import_spec, _module_search_paths(module_name), binding._import_identity))
+            kind, target = 'import', binding._import_spec
         else:
             try:
-                payload = pickle.dumps(binding.callback)
+                kind, target = 'pickle', pickle.dumps(binding.callback)
             except Exception as exc:
                 raise ValueError(
                     f'controller binding {name!r} is not picklable for parallel worker processes; '
                     'define it at module top level or load it with load_controllers()'
                 ) from exc
             module_name = getattr(binding.callback, '__module__', None)
-            entries.append(('pickle', binding.name, binding.version, binding._config_json, payload,
-                            _module_search_paths(module_name), _module_identity(sys.modules.get(module_name))))
+        if _module_identity(sys.modules.get(module_name)) != binding._import_identity:
+            raise ValueError(f'decoder module {module_name!r} changed since registration')
+        entries.append((kind, binding.name, binding.version, binding._config_json, target,
+                        _module_search_paths(module_name), binding._import_identity))
     return tuple(entries)
 
 
@@ -630,9 +629,15 @@ class ParallelSampler:
     def run(self, shots=1, *, seed=0, offset=0, progress_every=None, _started=None, _preparation=None):
         """Sample ``shots`` histories across the worker processes and return a standard result dictionary."""
         from . import _native
+        self._check_owner()
+        return _native.call_with_file_execution(
+            self._compiled._execution.handle,
+            lambda: self._run(shots, seed, offset, progress_every, _started, _preparation))
+
+    def _run(self, shots, seed, offset, progress_every, _started, _preparation):
+        from . import _native
         from .file_api import _build_run_result
 
-        self._check_owner()
         if not self._lock.acquire(blocking=False):
             raise RuntimeError('ParallelSampler is already in use')
         try:

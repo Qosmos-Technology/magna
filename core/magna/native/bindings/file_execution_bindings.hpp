@@ -93,6 +93,18 @@ PyObject* prepare_file_execution(PyObject*, PyObject* cap) {
         Py_RETURN_NONE;
     } catch(...) { return execution_error(); }
 }
+// Hold ownership across the Python parts of a run, including waits that release
+// the GIL. Native operations on the calling thread can re-enter this guard.
+PyObject* call_with_file_execution(PyObject*, PyObject* args) {
+    try {
+        PyObject *cap, *callback;
+        if(!PyArg_ParseTuple(args, "OO", &cap, &callback)) return nullptr;
+        auto* owner = execution_handle(cap);
+        if(!owner) return nullptr;
+        CompiledExperiment::ExclusiveUse use(*owner->run);
+        return PyObject_CallNoArgs(callback);
+    } catch(...) { return execution_error(); }
+}
 PyObject* file_execution_state(PyObject*, PyObject* args) {
     try {
         PyObject* cap;

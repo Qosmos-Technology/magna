@@ -89,6 +89,8 @@ PyMethodDef methods[] = {{"literal_program_layout", literal_program_layout, METH
         {"controller_bits_valid", controller_bits_valid, METH_O, "Validate exact integer/bool controller bit values."},
         {"make_file_execution", make_file_execution, METH_VARARGS, "Own file compilation and native sampling state."},
         {"prepare_file_execution", prepare_file_execution, METH_O, "Complete native file query preparation."},
+        {"call_with_file_execution", call_with_file_execution, METH_VARARGS,
+                "Run a callback with exclusive use of the compiled task on this thread."},
         {"file_execution_state", file_execution_state, METH_VARARGS, "Inspect file execution counters and resources."},
         {"file_execution_counters", file_execution_counters, METH_O, "Export additive execution counters."},
         {"include_file_execution_counters", include_file_execution_counters, METH_VARARGS,

@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 from types import MappingProxyType
 from . import _native
 
@@ -106,6 +107,9 @@ class ControllerBinding:
         canonical = json.dumps(self.config, sort_keys=True, separators=(",", ":"), allow_nan=False)
         object.__setattr__(self, "_config_json", canonical)
         object.__setattr__(self, "config", json.loads(canonical))
+        # Spawn re-imports top-level functions by name, even when passed via pickle.
+        module = sys.modules.get(getattr(self.callback, '__module__', None))
+        object.__setattr__(self, '_import_identity', _module_identity(module))
 
     @property
     def fingerprint(self):
@@ -140,9 +144,8 @@ class ControllerRegistry:
                 raise TypeError("registry entries must be ControllerBinding objects")
             copied = self.register(binding.name, binding.callback, version=binding.version,
                                    config=json.loads(binding._config_json))
-            if binding._import_spec is not None:
-                object.__setattr__(copied, '_import_spec', binding._import_spec)
-                object.__setattr__(copied, '_import_identity', binding._import_identity)
+            object.__setattr__(copied, '_import_spec', binding._import_spec)
+            object.__setattr__(copied, '_import_identity', binding._import_identity)
 
     def register(self, name, callback, *, version, config=None):
         if name in self._bindings:

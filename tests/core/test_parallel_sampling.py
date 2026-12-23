@@ -1,17 +1,21 @@
 """Tests for persistent multi-process CPU parallel sampling and C++ batch merging."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from functools import lru_cache
 import gc
+import importlib
 from io import StringIO
 import json
 import math
 import multiprocessing as mp
 import os
 from pathlib import Path
+from random import Random
 import re
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -101,6 +105,68 @@ def _assert_results_identical(test, first, second):
 
 
 class ParallelSamplingTests(unittest.TestCase):
+    def test_registered_decoder_rejects_source_edit_between_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            name = 'magna_registered_decoder'
+            module = Path(folder) / (name + '.py')
+            module.write_text('def decode(bits, config): return (0,)\n')
+            self.addCleanup(sys.modules.pop, name, None)
+            with patch.object(sys, 'path', [folder, *sys.path]):
+                callback = importlib.import_module(name).decode
+            registry = ControllerRegistry()
+            registry.register('d', callback, version='1')
+            circuit = parse_circuit('M 0\nDETECTOR rec[-1]\nCONTROL[d] det[0] -> ctrl[0]\nCX ctrl[0] 1',
+                                    controllers=registry)
+            compiled = compile_circuit(circuit, task={'outputs': [1]}, ideal_state=parse_circuit('I 0'))
+            first = run(compiled, shots=8, seed=7, workers=2)
+            self.assertEqual(first['estimates']['error'], 0)
+            before = compiled.queries
+            module.write_text('def decode(bits, config): return (1,)  # changed\n')
+            with self.assertRaisesRegex(ValueError, 'decoder module .*changed'):
+                run(compiled, shots=8, seed=7, workers=2)
+            self.assertEqual(compiled.queries, before)
+            self.assertEqual(run(compiled, shots=8, seed=7)['estimates']['error'], 0)
+            # A later registry snapshot must keep the identity from registration.
+            copied = parse_circuit(circuit.to_text(), controllers=registry)
+            with self.assertRaisesRegex(ValueError, 'decoder module .*changed'):
+                ParallelSampler(compile_circuit(copied, task={'outputs': [1]}), workers=2)
+
+    def test_parallel_run_excludes_other_threads_until_counters_are_merged(self):
+        from magna import cpu_parallel
+        compiled = self._native_task()
+        original_wait = cpu_parallel.wait
+        entered, release = Event(), Event()
+
+        def paused_wait(*args, **kwargs):
+            entered.set()
+            if not release.wait(15):
+                raise TimeoutError('concurrent call did not return')
+            return original_wait(*args, **kwargs)
+
+        with ParallelSampler(compiled, workers=2) as pool, ThreadPoolExecutor(max_workers=1) as executor:
+            pool.run(8)  # Warm pool waits only after dispatching work.
+            for reuse in (False, True):
+                with self.subTest(reuse=reuse), patch.object(cpu_parallel, 'wait', paused_wait):
+                    entered.clear()
+                    release.clear()
+                    before = compiled.queries
+                    if reuse:
+                        first = executor.submit(pool.run, 64, seed=7)
+                    else:
+                        first = executor.submit(run, compiled, shots=64, seed=7, workers=2)
+                    try:
+                        self.assertTrue(entered.wait(15))
+                        with self.assertRaisesRegex(RuntimeError, 'in use by another thread'):
+                            run(compiled, shots=1)
+                        with self.assertRaisesRegex(RuntimeError, 'in use by another thread'):
+                            compiled.sample(Random(1))
+                    finally:
+                        release.set()
+                    result = first.result(timeout=30)
+                    self.assertEqual((result['status'], result['completed']), ('complete', 64))
+                    self.assertEqual(compiled.queries, before + result['resources']['queries'])
+                    self.assertEqual(run(compiled, shots=1)['status'], 'complete')
+
     def test_import_uses_original_module_and_rejects_changed_source(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -501,6 +567,8 @@ class ParallelSamplingTests(unittest.TestCase):
         with patch('magna.cpu_parallel.wait', side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 pool.run(shots=64)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            self.assertEqual(executor.submit(run, compiled, shots=1).result(timeout=10)['status'], 'complete')
         self.assertTrue(pool._closed)
         self.assertFalse(pids & {p.pid for p in mp.active_children()})
 

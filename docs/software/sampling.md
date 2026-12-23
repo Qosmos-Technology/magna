@@ -168,11 +168,16 @@ python scripts/run_task.py examples/bh2-T --shots 10000 --workers 4 --output res
 In scripts, put both `run(..., workers=2)` and `ParallelSampler` calls inside
 `if __name__ == "__main__":` so spawned processes can import the script safely.
 `ParallelSampler` reuses worker processes and their compiled task across calls.
+Only one thread can use a compiled circuit at a time. While a run waits for workers
+or merges results, a second thread trying to sample that circuit gets a `RuntimeError`.
+Compile a separate circuit per thread for concurrent runs.
 Each worker runs in its own Python process and keeps its own decoder instances and module-level caches.
 For reproducible draws, decoder outputs must be independent of worker assignment and previous draws.
 Decoders passed to parallel workers must be loaded via `load_controllers` or defined at module top level
 so child processes can import them; local closures or lambdas are rejected before workers start.
-Workers check that file-backed decoder modules resolve to the same file and contents as in the parent.
+For file-backed decoders, both `ControllerRegistry.register` and `load_controllers` record
+the module's path and a hash of its contents. Creating a pool fails if either has changed.
+Workers also check the file when they import the decoder.
 Memory scales roughly with the number of workers, and small runs may be slower than `workers=1`
 due to process startup. Each compiled task can keep up to about 16 MiB of cached frame results per process.
 An interruption, a worker crash or a pool timeout closes the pool and raises an exception.

@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from difflib import get_close_matches
 from fractions import Fraction
+from functools import wraps
 from pathlib import Path
 from random import Random
 from time import monotonic
@@ -463,6 +464,18 @@ def _build_run_result(compiled, *, summary, shots, seed, workers, failures, prep
     return result
 
 
+def _exclusive_run(function):
+    """Protect a shared task from the first counter read through the final result."""
+    @wraps(function)
+    def guarded(circuit, **kwargs):
+        if not isinstance(circuit, CompiledCircuit):
+            return function(circuit, **kwargs)
+        from . import _native
+        return _native.call_with_file_execution(circuit._execution.handle, lambda: function(circuit, **kwargs))
+    return guarded
+
+
+@_exclusive_run
 def run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None,
         ideal_state=None, recovery=None, sampling=None, progress_every=None, workers=1):
     """Draw shots histories and return the aggregate result dictionary.
