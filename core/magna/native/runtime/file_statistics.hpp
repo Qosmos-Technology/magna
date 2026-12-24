@@ -91,9 +91,12 @@ struct ScientificMoments {
     void merge(ScientificMoments other) {
         if(!other.count) return;
         if(!count) { *this = other; return; }
+        auto nonzero = [](const ScientificMoments& m, size_t j) {
+            return j == 0 ? (m.mean[0] != 0 || m.root[0] != 0) : (m.mean[1] != 0 || m.root[1] != 0 || m.root[2] != 0);
+        };
         for(size_t j = 0; j < 2; j++) {
-            auto scale = mean[j] == 0 ? other.scales[j] : other.mean[j] == 0 ? scales[j]
-                                                                 : std::max(scales[j], other.scales[j]);
+            bool left_nz = nonzero(*this, j), right_nz = nonzero(other, j);
+            auto scale = !left_nz ? other.scales[j] : !right_nz ? scales[j] : std::max(scales[j], other.scales[j]);
             auto left = scales[j] - scale, right = other.scales[j] - scale;
             mean[j] = rescale(mean[j], left); other.mean[j] = rescale(other.mean[j], right);
             for(size_t k = j ? 1 : 0; k <= (j ? 2 : 0); k++) {
@@ -138,11 +141,35 @@ struct ScientificAccumulator {
     std::vector<std::optional<int64_t>> top;
     std::vector<int64_t> scales;
     FileStatistics stats;
+    // Optional QR root covariance factor for (acceptance, error), enabled on
+    // parallel chunk batches so workers=1 keeps identical serial arithmetic.
+    bool use_qr = false;
+    ScientificMoments pair_qr;
     // Storage reused by add(); it carries nothing from one row to the next.
     std::vector<std::optional<int64_t>> next_top;
     std::vector<int64_t> next_scales;
     static long double rescale(long double value, int64_t shift) {
-        return shift < std::numeric_limits<int>::min() ? 0 : std::ldexp(value, int(shift));
+        return shift == 0 ? value : shift < std::numeric_limits<int>::min() ? 0 : std::ldexp(value, int(shift));
+    }
+    static std::pair<double, int64_t> normalized_scientific(ScientificValue v) {
+        if(v.first == 0) return {0., 0};
+        if(std::abs(v.first) >= 0.5 && std::abs(v.first) < 1.0) return v;
+        int exp = 0;
+        double m = std::frexp(v.first, &exp);
+        return {m, v.second + exp};
+    }
+    static void rescale_stats(FileStatistics& target, const std::vector<int64_t>& from, const std::vector<int64_t>& to) {
+        auto shift = [&](size_t j) { return from[j] - to[j]; };
+        auto& a = target.acceptance;
+        a.mean = rescale(a.mean, shift(0));
+        a.m2 = rescale(a.m2, 2 * shift(0));
+        target.error.mean = rescale(target.error.mean, shift(1));
+        target.error.m2 = rescale(target.error.m2, 2 * shift(1));
+        target.cross = rescale(target.cross, shift(0) + shift(1));
+        for(size_t k = 0; k < target.moments.size(); k++) {
+            target.moments[k].mean = rescale(target.moments[k].mean, shift(k + 2));
+            target.moments[k].m2 = rescale(target.moments[k].m2, 2 * shift(k + 2));
+        }
     }
     void add(const std::vector<std::optional<ScientificValue>>& row) {
         if(count == 0) {
@@ -172,23 +199,48 @@ struct ScientificAccumulator {
         if(!finite) throw std::invalid_argument("finite draw value required");
         if(count && value.has_error != stats.has_error)
             throw std::invalid_argument("inconsistent error metric presence");
-        if(count) {
-            auto shift = [&](size_t j) { return scales[j] - next_scales[j]; };
-            auto& a = stats.acceptance;
-            a.mean = rescale(a.mean, shift(0));
-            a.m2 = rescale(a.m2, 2 * shift(0));
-            stats.error.mean = rescale(stats.error.mean, shift(1));
-            stats.error.m2 = rescale(stats.error.m2, 2 * shift(1));
-            stats.cross = rescale(stats.cross, shift(0) + shift(1));
-            for(size_t k = 0; k < stats.moments.size(); k++) {
-                stats.moments[k].mean = rescale(stats.moments[k].mean, shift(k + 2));
-                stats.moments[k].m2 = rescale(stats.moments[k].m2, 2 * shift(k + 2));
-            }
-        }
+        if(count) rescale_stats(stats, scales, next_scales);
         stats.add(value);
+        if(use_qr) {
+            ScientificMoments one;
+            one.count = 1;
+            auto a = normalized_scientific(*row[0]);
+            one.mean[0] = a.first;
+            one.scales[0] = a.second;
+            if(row[1]) {
+                auto e = normalized_scientific(*row[1]);
+                one.mean[1] = e.first;
+                one.scales[1] = e.second;
+            }
+            pair_qr.merge(one);
+        }
         top.swap(next_top);
         scales.swap(next_scales);
         count++;
+    }
+    void merge(ScientificAccumulator other) {
+        if(other.use_qr != use_qr) throw std::invalid_argument("inconsistent QR covariance mode");
+        if(!other.count) return;
+        if(!count) {
+            *this = std::move(other);
+            return;
+        }
+        if(other.top.size() != top.size()) throw std::invalid_argument("inconsistent scientific columns");
+        if(other.stats.has_error != stats.has_error) throw std::invalid_argument("inconsistent error metric presence");
+        next_top.resize(top.size());
+        next_scales.assign(top.size(), 0);
+        for(size_t j = 0; j < top.size(); j++) {
+            if(top[j] && other.top[j]) next_top[j] = std::max(*top[j], *other.top[j]);
+            else next_top[j] = top[j] ? top[j] : other.top[j];
+            if(next_top[j] && (*next_top[j] > 500 || *next_top[j] < -500)) next_scales[j] = *next_top[j];
+        }
+        rescale_stats(stats, scales, next_scales);
+        rescale_stats(other.stats, other.scales, next_scales);
+        stats.merge(other.stats);
+        if(use_qr) pair_qr.merge(other.pair_qr);
+        top.swap(next_top);
+        scales.swap(next_scales);
+        count += other.count;
     }
     ScientificSummary summary() const {
         ScientificSummary result;
@@ -204,12 +256,29 @@ struct ScientificAccumulator {
             values.push_back(ranged_value(ScientificValue{number, scale}));
         };
         bool se = count > 1;
-        append(result.estimates, true, stats.acceptance.mean, scales[0]);
-        append(result.estimates, stats.has_error, stats.error.mean, scales[1]);
-        append(result.estimates, stats.has_ratio(), stats.ratio(), scales[1] - scales[0]);
-        append(result.standard_errors, se, se ? stats.acceptance.standard_error() : 0, scales[0]);
-        append(result.standard_errors, se && stats.has_error, se ? stats.error.standard_error() : 0, scales[1]);
-        append(result.standard_errors, se && stats.has_ratio(), stats.ratio_error(), scales[1] - scales[0]);
+        if(use_qr) {
+            auto qr = pair_qr.summary(stats.has_error);
+            auto collapse_normal = [](RangedValue v) {
+                if(v.scientific && v.scientific->second != 0 && v.scientific->second >= -500 &&
+                        v.scientific->second <= 500) {
+                    double scaled = std::ldexp(v.scientific->first, int(v.scientific->second));
+                    if(scaled == 0 || (std::isfinite(scaled) && std::abs(scaled) >= 1e-250 && std::abs(scaled) <= 1e250))
+                        return ranged_value(ScientificValue{scaled, 0});
+                }
+                return v;
+            };
+            for(size_t j = 0; j < 3; j++) {
+                result.estimates.push_back(collapse_normal(qr.estimates[j]));
+                result.standard_errors.push_back(collapse_normal(qr.standard_errors[j]));
+            }
+        } else {
+            append(result.estimates, true, stats.acceptance.mean, scales[0]);
+            append(result.estimates, stats.has_error, stats.error.mean, scales[1]);
+            append(result.estimates, stats.has_ratio(), stats.ratio(), scales[1] - scales[0]);
+            append(result.standard_errors, se, se ? stats.acceptance.standard_error() : 0, scales[0]);
+            append(result.standard_errors, se && stats.has_error, se ? stats.error.standard_error() : 0, scales[1]);
+            append(result.standard_errors, se && stats.has_ratio(), stats.ratio_error(), scales[1] - scales[0]);
+        }
         for(size_t j = 0; j < stats.moments.size(); j++) {
             append(result.estimates, true, stats.moments[j].mean, scales[j + 2]);
             append(result.standard_errors, se, se ? stats.moments[j].standard_error() : 0, scales[j + 2]);

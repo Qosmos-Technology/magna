@@ -15,10 +15,11 @@ except ImportError as exc:
     ) from (exc if _built else None)
 from ._native import ResourceLimit
 from .circuit_file import CircuitFile, CircuitSyntaxError, ControllerRegistry, SourceLocation, load_circuit, parse_circuit
+from .cpu_parallel import ParallelSampler
 from .file_api import CompiledCircuit, compile_circuit, load_controllers, run
 from .low_weight import enumerate_errors
 from .sampler_decision import compare_samplers
 
 __all__ = ['load_circuit', 'parse_circuit', 'load_controllers', 'compile_circuit', 'run', 'enumerate_errors',
-           'compare_samplers', 'CompiledCircuit', 'CircuitFile', 'ControllerRegistry', 'ResourceLimit',
-           'CircuitSyntaxError', 'SourceLocation']
+           'compare_samplers', 'CompiledCircuit', 'ParallelSampler', 'CircuitFile', 'ControllerRegistry',
+           'ResourceLimit', 'CircuitSyntaxError', 'SourceLocation']

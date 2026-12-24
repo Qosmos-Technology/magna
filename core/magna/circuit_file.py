@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
+import sys
 from types import MappingProxyType
 from . import _native
 
@@ -77,12 +78,23 @@ def _controller_error(message, source):
     return ValueError(message if source is None else f"{source}: {message}")
 
 
+def _module_identity(module):
+    """Pin the actual decoder file, independently of the declared version."""
+    filename = getattr(module, '__file__', None)
+    if not filename:
+        return None
+    path = Path(filename).resolve()
+    return str(path), sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
 @dataclass(frozen=True)
 class ControllerBinding:
     name: str
     version: str
     callback: object = field(repr=False, compare=False)
     config: object = field(default_factory=dict)
+    _import_spec: str | None = field(default=None, init=False, repr=False, compare=False)
+    _import_identity: tuple | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if self.name in _BUILTIN_CONTROLS or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", self.name):
@@ -95,6 +107,9 @@ class ControllerBinding:
         canonical = json.dumps(self.config, sort_keys=True, separators=(",", ":"), allow_nan=False)
         object.__setattr__(self, "_config_json", canonical)
         object.__setattr__(self, "config", json.loads(canonical))
+        # Spawn re-imports top-level functions by name, even when passed via pickle.
+        module = sys.modules.get(getattr(self.callback, '__module__', None))
+        object.__setattr__(self, '_import_identity', _module_identity(module))
 
     @property
     def fingerprint(self):
@@ -127,8 +142,10 @@ class ControllerRegistry:
         for binding in source:
             if not isinstance(binding, ControllerBinding):
                 raise TypeError("registry entries must be ControllerBinding objects")
-            self.register(binding.name, binding.callback, version=binding.version,
-                          config=json.loads(binding._config_json))
+            copied = self.register(binding.name, binding.callback, version=binding.version,
+                                   config=json.loads(binding._config_json))
+            object.__setattr__(copied, '_import_spec', binding._import_spec)
+            object.__setattr__(copied, '_import_identity', binding._import_identity)
 
     def register(self, name, callback, *, version, config=None):
         if name in self._bindings:

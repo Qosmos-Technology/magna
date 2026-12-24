@@ -48,7 +48,8 @@ The enumeration result and the `magna validate` report carry the same version.
 | `schema_version`, `software_version` | Identifiers |
 | `status` | `complete` or `failed` |
 | `requested`, `completed`, `failed`, `not_attempted` | Shot counts |
-| `seed`, `route`, `method`, `history_sampler` | Execution identity; `route` is `linear` or `nonlinear` |
+| `seed`, `workers`, `route`, `method`, `history_sampler` | Execution identity; `route` is `linear` or `nonlinear` |
+| `offset` | Number of the first draw; present only for [parallel runs](sampling.md#parallel-sampling), including `ParallelSampler` with one worker |
 | `estimates` | `acceptance`, `error`, `conditional_error`, `moments` |
 | `standard_errors` | Standard errors of the same fields; `null` with fewer than two draws |
 | `estimates_scientific`, `standard_errors_scientific` | The same values as `{"mantissa", "exponent2"}` objects |
@@ -60,8 +61,8 @@ The enumeration result and the `magna validate` report carry the same version.
 | `evaluation` | `output_mapping`, `ideal_state` and `recovery` identity, `error_metric`, `observables` convention |
 | `normalization`, `uncertainty` | Text describing the estimator conventions |
 | `fingerprints` | Hashes of `circuit`, `task`, `controllers`, `options`, `sampling`, `ideal_state`, `recovery` |
-| `timings` | `total_seconds`, `compile_seconds`, `preparation_seconds`, `sampling_seconds`, `query_seconds`, `decoder_seconds`, `support_seconds` |
-| `resources` | `queries`, `compilations`, configured `limits` and the `compilation` report |
+| `timings` | `total_seconds`, `compile_seconds`, `preparation_seconds`, `sampling_seconds`, `query_seconds`, `decoder_seconds`, `support_seconds`, and `startup_seconds` for parallel runs |
+| `resources` | `queries`, `compilations`, configured `limits` and the `compilation` report. A parallel run that stopped early can add `discarded_queries`: evaluations spent on draws after the stopping point, which `queries` leaves out |
 | `failures` | List of `{phase, shot, type, message}` |
 | `sampled_records` | Per-draw values of the task's `sample_records`, or `null` |
 

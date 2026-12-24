@@ -20,6 +20,17 @@ struct RuntimeLimits : BoundaryLimits {
     std::optional<size_t> queries;
     std::optional<double> seconds;
 };
+struct RunContextDelta {
+    size_t queries = 0, compilations = 0, shared_path_gates = 0;
+    double compile_seconds = 0, kernel_seconds = 0, decoder_seconds = 0;
+    size_t support_updates = 0, support_geometry_updates = 0, support_geometry_reuses = 0, support_term_visits = 0,
+           support_tensor_expansions = 0;
+    double support_seconds = 0;
+    size_t completed_history_reuses = 0, target_frame_reuses = 0;
+    std::map<std::string, size_t> reference_network_evaluations;
+    size_t reference_network_preparations = 0, reference_network_resource_constructions = 0,
+           reference_network_coordinate_constructions = 0;
+};
 struct RunContext {
     std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
     size_t queries = 0, query_base = 0, compilations = 0, shared_path_gates = 0;
@@ -35,6 +46,34 @@ struct RunContext {
     void begin_run() {
         started = std::chrono::steady_clock::now();
         query_base = queries;
+    }
+    RunContextDelta snapshot() const {
+        return {queries, compilations, shared_path_gates, compile_seconds, kernel_seconds, decoder_seconds,
+                support_updates, support_geometry_updates, support_geometry_reuses, support_term_visits,
+                support_tensor_expansions, support_seconds, completed_history_reuses, target_frame_reuses,
+                reference_network_evaluations, reference_network_preparations,
+                reference_network_resource_constructions, reference_network_coordinate_constructions};
+    }
+    void include(const RunContextDelta& delta) {
+        queries += delta.queries;
+        compilations += delta.compilations;
+        shared_path_gates += delta.shared_path_gates;
+        compile_seconds += delta.compile_seconds;
+        kernel_seconds += delta.kernel_seconds;
+        decoder_seconds += delta.decoder_seconds;
+        support_updates += delta.support_updates;
+        support_geometry_updates += delta.support_geometry_updates;
+        support_geometry_reuses += delta.support_geometry_reuses;
+        support_term_visits += delta.support_term_visits;
+        support_tensor_expansions += delta.support_tensor_expansions;
+        support_seconds += delta.support_seconds;
+        completed_history_reuses += delta.completed_history_reuses;
+        target_frame_reuses += delta.target_frame_reuses;
+        reference_network_preparations += delta.reference_network_preparations;
+        reference_network_resource_constructions += delta.reference_network_resource_constructions;
+        reference_network_coordinate_constructions += delta.reference_network_coordinate_constructions;
+        for(const auto& [purpose, count] : delta.reference_network_evaluations)
+            reference_network_evaluations[purpose] += count;
     }
     void check(const RuntimeLimits& limits) const {
         if(limits.seconds &&

@@ -62,6 +62,9 @@ print(result["status"])
 
 The `version` string is recorded in the result's fingerprints so that runs identify the decoder used.
 
+To sample on several CPU cores, the worker processes must be able to import the function;
+see [decoders in parallel runs](sampling.md#decoders-in-parallel-runs).
+
 ## Register functions from a JSON file
 
 The command line takes `--controllers controllers.json`:

@@ -279,9 +279,10 @@ struct FileNoiseDraw {
     FileFraction weight{Integer(1)};
     std::optional<std::pair<double, int64_t>> scientific_weight;
 };
-inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool sparse, bool skip_conditional = false) {
+template <class Rng>
+inline FileNoiseDraw draw_noise_with(
+        const FileNoisePlan& plan, Rng& rng, bool sparse, bool skip_conditional = false) {
     if(sparse && !plan.has_actions) throw std::invalid_argument("noise action table required");
-    Mt19937_64 rng(seed);
     FileNoiseDraw out;
     if(!sparse) out.selected.assign(plan.categories.size(), -1);
     auto counts = plan.absent_counts[skip_conditional];
@@ -339,6 +340,10 @@ inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool s
     if(plan.factor_powers.empty()) out.scientific_weight = std::pair<double, int64_t>{0.5, 1};
     else if(!plan.count_scientific.empty()) out.scientific_weight = plan.count_scientific[present[0]];
     return out;
+}
+inline FileNoiseDraw draw_noise(const FileNoisePlan& plan, uint64_t seed, bool sparse, bool skip_conditional = false) {
+    Mt19937_64 rng(seed);
+    return draw_noise_with(plan, rng, sparse, skip_conditional);
 }
 
 } // namespace magic_native

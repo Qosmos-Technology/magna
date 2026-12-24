@@ -42,6 +42,34 @@ struct EfficiencyMoments {
         mean += delta * (w / total);
         mass = total;
     }
+    void merge(EfficiencyMoments other) {
+        if(!other.mass) return;
+        if(!mass) {
+            *this = other;
+            return;
+        }
+        if(other.exponent > exponent) {
+            auto factor = efficiency_shift(1, exponent - other.exponent);
+            mass *= factor;
+            m2 *= factor;
+            exponent = other.exponent;
+        } else if(exponent > other.exponent) {
+            auto factor = efficiency_shift(1, other.exponent - exponent);
+            other.mass *= factor;
+            other.m2 *= factor;
+            other.exponent = exponent;
+        }
+        if(!other.mass) return;
+        if(!mass) {
+            *this = other;
+            return;
+        }
+        auto total = mass + other.mass;
+        auto delta = other.mean - mean;
+        m2 += other.m2 + delta * delta * (mass / total) * other.mass;
+        mean += delta * (other.mass / total);
+        mass = total;
+    }
     ScientificValue sum() const { return efficiency_scaled(mass, exponent); }
     ScientificValue residual(long double center) const {
         auto delta = mean - center;
@@ -73,6 +101,22 @@ struct HistoryEfficiency {
         auto square = efficiency_product(a, a);
         proposal.add(square, value);
         born.add(efficiency_product(square, efficiency_quotient(noise, w)), value);
+    }
+    void merge(const HistoryEfficiency& other) {
+        if(!other.count) return;
+        if(!count) {
+            *this = other;
+            return;
+        }
+        count += other.count;
+        zeros += other.zeros;
+        missing_error = missing_error || other.missing_error;
+        range_lost = range_lost || other.range_lost;
+        acceptance.merge(other.acceptance);
+        proposal.merge(other.proposal);
+        born.merge(other.born);
+        weights.merge(other.weights);
+        weight_squares.merge(other.weight_squares);
     }
     const char* status() const {
         if(missing_error) return "no_error_metric";

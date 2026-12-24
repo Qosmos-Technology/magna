@@ -24,7 +24,7 @@ result = run(compiled, shots=1000, seed=7)
 | `parse_circuit(text, *, controllers=None, source="<string>", max_instructions=1000000, max_qubits=65536)` | A `CircuitFile` from text; a file that exceeds either budget raises `ResourceLimit` |
 | `load_controllers(path)` | A `ControllerRegistry` from a bindings JSON |
 | `compile_circuit(circuit, *, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None)` | A `CompiledCircuit` with all queries prepared |
-| `run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None, progress_every=None)` | A [result](results.md) dictionary; `circuit` may also be a `CompiledCircuit` |
+| `run(circuit, *, shots=1, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None, progress_every=None, workers=1)` | A [result](results.md) dictionary; `circuit` may also be a `CompiledCircuit` |
 | `enumerate_errors(circuit, *, max_weight, task=None, ideal_state=None, recovery=None, controllers=None, options=None, max_patterns=100000, max_branches=4096, max_record_bits=64, include_patterns=False)` | An [enumeration result](enumeration.md) |
 | `compare_samplers(circuit, *, pilot_shots, seed=0, task=None, options=None, controllers=None, ideal_state=None, recovery=None, sampling=None)` | A pilot report with `gamma` and `recommended_sampler` |
 
@@ -36,6 +36,7 @@ Argument conventions:
 - `ideal_state` and `recovery` are paths, `CircuitFile` objects, or (for `ideal_state`) an object `{"circuit": ..., "outputs": [...], "postselection": {...}}`. Give each in the task or as an argument, not both. Paths passed as arguments are relative to the working directory.
 - `sampling` is a dictionary or JSON path: `{"method": "physical"}` or `{"method": "importance", "proposal_scale": "10"}`.
 - `options` is a dictionary of [resource options](options.md), including `history_sampler`.
+- `workers` is the number of CPU worker processes; see [parallel sampling](sampling.md#parallel-sampling).
 
 ### CompiledCircuit
 
@@ -50,7 +51,20 @@ Preparation happens in `compile_circuit`. It draws no randomness and calls no de
 A [resource option](options.md) that is too small for the task raises `ResourceLimit`; see [errors](#errors).
 Repeated `run(compiled, ...)` and `sample` calls reuse the prepared decompositions.
 A compiled circuit serves one thread at a time: a call from a second thread while another
-is running raises `RuntimeError`. To sample in parallel, compile one circuit per thread.
+is running raises `RuntimeError`. To run separate jobs from several threads, compile one circuit per thread;
+to use several CPU cores for one run, set `workers`.
+
+### ParallelSampler
+
+`ParallelSampler(compiled, *, workers, timeout=None)` keeps worker processes for repeated runs of one
+`CompiledCircuit`. Use it in a `with` block; see [repeated runs](sampling.md#repeated-runs).
+`timeout` limits each run in seconds, including starting the workers.
+
+| Member | Meaning |
+|---|---|
+| `run(shots=1, *, seed=0, offset=0, progress_every=None)` | Samples `shots` draws, numbered from `offset`, and returns a [result](results.md) dictionary |
+| `workers` | The number of workers requested |
+| `close()` | Stops the workers; leaving the `with` block does the same |
 
 ### CircuitFile and ControllerRegistry
 
@@ -70,7 +84,8 @@ see [classical feedback](controllers.md#register-a-function-in-python).
 | `ValueError` | A task, option, target or decoder binding is invalid |
 | `ResourceLimit` | A [resource option](options.md) is too small for the task |
 | `MemoryError` | The machine runs out of memory |
-| `RuntimeError` | The simulator fails internally; please report it with the circuit and task |
+| `TimeoutError` | A `ParallelSampler` run exceeds its `timeout` |
+| `RuntimeError` | A compiled circuit or `ParallelSampler` is already in use, a `ParallelSampler` is closed, or a worker process fails. Any other `RuntimeError` is an internal failure; please report it with the circuit and task |
 
 `CircuitSyntaxError`, `SourceLocation` and `ResourceLimit` are imported from `magna`.
 `ResourceLimit` is a `RuntimeError`. Its message names the option, and its attributes carry the same information:

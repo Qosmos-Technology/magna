@@ -20,8 +20,9 @@ python scripts/run_task.py examples/bh2-T --shots 1024 --seed 7 --output bh2.jso
 
 `scripts/run_task.py` reads the directory's `run.json`, registers any local decoder listed in
 `controllers.json`, and calls the public `run` function. It contains no protocol-specific code.
-Override the shot count, seed and history sampler on the command line; `--progress-every N`
-prints progress with kappa. The exit status is 0 when the result is complete.
+Override the shot count, seed and history sampler on the command line; `--workers N` samples
+on [several CPU cores](sampling.md#parallel-sampling), and `--progress-every N` prints progress with kappa.
+The exit status is 0 when the result is complete.
 
 To run a task outside the repository, copy its directory and `scripts/run_task.py`
 next to an installed simulator, install the task's `requirements.txt`, and run:
@@ -43,7 +44,7 @@ Run each task in its own Python process, because decoder module names are local 
 | `run.json` | Circuit and task file names, shots, seed, resource options and sampling method |
 | `requirements.txt` | Python dependencies of the task and its decoder |
 
-Change `shots`, `seed`, `options` or `sampling` in `run.json` to reconfigure a task;
+Change `shots`, `seed`, `options` or `sampling` in `run.json`, or add `workers`, to reconfigure a task;
 the physical error model lives in the circuit file.
 
 ### Reading a result

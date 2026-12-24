@@ -5,6 +5,7 @@
 #include "observation.hpp"
 #include "sampling.hpp"
 #include "marginal.hpp"
+#include "../foundation/philox.hpp"
 #include <atomic>
 #include <functional>
 #include <thread>
@@ -161,6 +162,10 @@ struct ExecutionHooks {
     std::function<uint64_t()> seed;
     std::function<std::vector<int>(const std::string&, size_t, const std::vector<int>&, size_t)> controller;
     std::function<Bits(const StabilizerTerms&, size_t)> branch;
+    // Optional counter-based generators for indexed draws; null keeps the
+    // existing serial seed/mt19937_64 path unchanged.
+    Philox* noise_rng = nullptr;
+    Philox* history_rng = nullptr;
 };
 struct CompiledExperiment {
     // One thread at a time uses a compiled experiment; nested use on that thread
@@ -450,6 +455,17 @@ public:
     bool needs_history() const {
         return nonlinear() || !source.guarded_ids.empty() || !task.boundaries.sample_records.empty();
     }
+    // Reserve a complete indexed draw before scheduling it out of order.
+    // Zero acceptance can skip observables and fidelity, so this is an upper bound.
+    size_t max_queries_per_draw() const {
+        size_t bound = 1 + task.boundaries.observables.size() + size_t(source.target.has_value());
+        if(proposal) return bound + 1; // one final history mass
+        auto marginal = [](const ObservationRequest& r) { return r.pending && !r.affine; };
+        for(const auto& r : observation.protocol) bound += marginal(r);
+        for(const auto& r : observation.recovery) bound += marginal(r);
+        if(observation.samples) bound += marginal(*observation.samples);
+        return bound;
+    }
     void prepare_sector(FileBoundary& engine, FileBoundary* target) {
         sector_rows.clear();
         sector_support = {};
@@ -572,7 +588,8 @@ public:
     }
     ActualNoise draw(const ExecutionHooks& hooks) const {
         if(noise.categories.empty()) return {};
-        auto selected = draw_noise(noise, hooks.seed(), true, true);
+        auto selected = hooks.noise_rng ? draw_noise_with(noise, *hooks.noise_rng, true, true)
+                                        : draw_noise(noise, hooks.seed(), true, true);
         ActualNoise out;
         out.drawn = std::move(selected.selected);
         out.weight = std::move(selected.weight);
@@ -786,8 +803,10 @@ private:
                     uniform.linear.resize(dimension);
                     uniform.upper.resize(dimension);
                     StabilizerTerms distribution{{Scalar(1), std::move(uniform)}};
-                    coordinates = hooks.branch ? hooks.branch(distribution, dimension)
-                                               : sample_boundary(distribution, dimension, hooks.seed());
+                    coordinates = hooks.branch
+                            ? hooks.branch(distribution, dimension)
+                            : hooks.history_rng ? sample_boundary_with(distribution, dimension, *hooks.history_rng)
+                                                : sample_boundary(distribution, dimension, hooks.seed());
                 }
                 sector = run.sector_support.base ^ xors(run.sector_support.columns, coordinates);
             }
@@ -828,8 +847,10 @@ private:
                         support.upper.resize(dimension);
                         support.power = -2 * int64_t(dimension);
                         StabilizerTerms uniform{{Scalar(1), std::move(support)}};
-                        word = hooks.branch ? hooks.branch(uniform, pending)
-                                            : sample_boundary(uniform, pending, hooks.seed());
+                        word = hooks.branch
+                                ? hooks.branch(uniform, pending)
+                                : hooks.history_rng ? sample_boundary_with(uniform, pending, *hooks.history_rng)
+                                                    : sample_boundary(uniform, pending, hooks.seed());
                     }
                 } else {
                     run.context.check(run.limits);
@@ -842,7 +863,9 @@ private:
                     if(hooks.branch) {
                         word = hooks.branch(marginal.terms, pending);
                         sampled_mass = ProbabilityMarginal{marginal.terms, pending}.value(word);
-                    } else word = sample_boundary(marginal.terms, pending, hooks.seed(), &sampled_mass);
+                    } else if(hooks.history_rng)
+                        word = sample_boundary_with(marginal.terms, pending, *hooks.history_rng, &sampled_mass);
+                    else word = sample_boundary(marginal.terms, pending, hooks.seed(), &sampled_mass);
                 }
             }
             if(word.size() > pending) throw std::invalid_argument("sampled word outside requested labels");
@@ -888,8 +911,12 @@ private:
                 auto site = run.noise.conditional_sites.find(call.instruction);
                 if(site != run.noise.conditional_sites.end())
                     for(auto category : site->second) {
-                        Mt19937_64 rng(hooks.seed());
-                        auto choice = run.noise.categories[category]->draw(rng);
+                        int64_t choice = -1;
+                        if(hooks.history_rng) choice = run.noise.categories[category]->draw(*hooks.history_rng);
+                        else {
+                            Mt19937_64 rng(hooks.seed());
+                            choice = run.noise.categories[category]->draw(rng);
+                        }
                         if(choice >= 0) drawn.push_back(int64_t(run.noise.offsets[category] + size_t(choice)));
                     }
                 engine->transport_noise(run.noise.actions, drawn, protocol_assignment.frame);
@@ -962,6 +989,15 @@ public:
         draw_state.result.noise = supplied ? std::move(*supplied) : draw(hooks);
         draw_state.initialize();
         return draw_state.finish();
+    }
+    HistoryResult sample_indexed(uint64_t seed, uint64_t draw_index, const ExecutionHooks& base_hooks) {
+        if(!complete) prepare();
+        Philox noise_rng(draw_index, seed, 0);
+        Philox history_rng(draw_index, seed, 1);
+        ExecutionHooks local = base_hooks;
+        local.noise_rng = &noise_rng;
+        local.history_rng = &history_rng;
+        return sample(local);
     }
 };
 } // namespace magic_native

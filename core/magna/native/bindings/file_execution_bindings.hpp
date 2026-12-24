@@ -93,6 +93,18 @@ PyObject* prepare_file_execution(PyObject*, PyObject* cap) {
         Py_RETURN_NONE;
     } catch(...) { return execution_error(); }
 }
+// Hold ownership across the Python parts of a run, including waits that release
+// the GIL. Native operations on the calling thread can re-enter this guard.
+PyObject* call_with_file_execution(PyObject*, PyObject* args) {
+    try {
+        PyObject *cap, *callback;
+        if(!PyArg_ParseTuple(args, "OO", &cap, &callback)) return nullptr;
+        auto* owner = execution_handle(cap);
+        if(!owner) return nullptr;
+        CompiledExperiment::ExclusiveUse use(*owner->run);
+        return PyObject_CallNoArgs(callback);
+    } catch(...) { return execution_error(); }
+}
 PyObject* file_execution_state(PyObject*, PyObject* args) {
     try {
         PyObject* cap;
@@ -138,6 +150,7 @@ PyObject* file_execution_state(PyObject*, PyObject* args) {
         phase_set(out.p, "target_normalization", output_scalar(run.target_normalization));
         if(details) {
             // The per-draw counter sync omits these fixed names.
+            phase_set(out.p, "max_queries_per_draw", PyLong_FromSize_t(run.max_queries_per_draw()));
             Object targets(PyTuple_New(run.task.boundaries.target_records.size()));
             for(size_t j = 0; j < run.task.boundaries.target_records.size(); j++)
                 PyTuple_SET_ITEM(targets.p, j, PyUnicode_FromString(run.task.boundaries.target_records[j].c_str()));
@@ -427,10 +440,162 @@ FileBatch* file_batch_handle(PyObject* cap) {
     return static_cast<FileBatch*>(PyCapsule_GetPointer(cap, "magic-file-batch-v1"));
 }
 void file_batch_destructor(PyObject* cap) { delete file_batch_handle(cap); }
-PyObject* make_file_batch(PyObject*, PyObject*) {
+ExecutionHooks execution_hooks_indexed(FileExecutionBinding& owner) {
+    ExecutionHooks hooks;
+    hooks.controller = [&owner](const std::string& stage, size_t index, const std::vector<int>& bits, size_t count) {
+        CallbackGIL gil;
+        auto* group = field(owner.callbacks, stage.c_str());
+        Seq callbacks(group);
+        Object inputs(output_int_tuple(bits)), width(PyLong_FromSize_t(count));
+        Object result(PyObject_CallFunctionObjArgs(callbacks[index], inputs.p, width.p, nullptr));
+        return intvec(result.p);
+    };
+    return hooks;
+}
+uint64_t uint64_exact(PyObject* p, const char* name) {
+    if(!PyLong_CheckExact(p)) throw std::invalid_argument(std::string(name) + " must be an integer");
+    auto value = PyLong_AsUnsignedLongLong(p);
+    if(PyErr_Occurred()) {
+        PyErr_Clear();
+        throw std::invalid_argument(std::string(name) + " outside uint64 range");
+    }
+    return uint64_t(value);
+}
+PyObject* output_run_counters(const RunContextDelta& c) {
+    Object out(Py_BuildValue("{s:n,s:n,s:n,s:d,s:d,s:d,s:n,s:n,s:n,s:n,s:n,s:d,s:n,s:n,s:n,s:n,s:n}",
+            "queries", Py_ssize_t(c.queries), "compilations", Py_ssize_t(c.compilations),
+            "shared_path_gates", Py_ssize_t(c.shared_path_gates),
+            "compile_seconds", c.compile_seconds, "kernel_seconds", c.kernel_seconds,
+            "decoder_seconds", c.decoder_seconds, "support_updates", Py_ssize_t(c.support_updates),
+            "support_geometry_updates", Py_ssize_t(c.support_geometry_updates),
+            "support_geometry_reuses", Py_ssize_t(c.support_geometry_reuses),
+            "support_term_visits", Py_ssize_t(c.support_term_visits),
+            "support_tensor_expansions", Py_ssize_t(c.support_tensor_expansions),
+            "support_seconds", c.support_seconds,
+            "completed_history_reuses", Py_ssize_t(c.completed_history_reuses),
+            "target_frame_reuses", Py_ssize_t(c.target_frame_reuses),
+            "reference_network_preparations", Py_ssize_t(c.reference_network_preparations),
+            "reference_network_resource_constructions", Py_ssize_t(c.reference_network_resource_constructions),
+            "reference_network_coordinate_constructions", Py_ssize_t(c.reference_network_coordinate_constructions)));
+    Object evaluations(PyDict_New());
+    for(const auto& [purpose, count] : c.reference_network_evaluations)
+        phase_set(evaluations.p, purpose.c_str(), PyLong_FromSize_t(count));
+    phase_set(out.p, "reference_network_evaluations", Py_NewRef(evaluations.p));
+    return Py_NewRef(out.p);
+}
+double finite_nonneg_double(PyObject* p, const char* name) {
+    double v = PyFloat_AsDouble(p);
+    if(PyErr_Occurred() || !std::isfinite(v) || v < 0)
+        throw std::invalid_argument(std::string(name) + " must be a finite nonnegative number");
+    return v;
+}
+RunContextDelta read_run_counters(PyObject* raw) {
+    if(!PyDict_Check(raw)) throw std::invalid_argument("counter delta must be a dictionary");
+    RunContextDelta d;
+    d.queries = natural(field(raw, "queries"));
+    d.compilations = natural(field(raw, "compilations"));
+    d.shared_path_gates = natural(field(raw, "shared_path_gates"));
+    d.compile_seconds = finite_nonneg_double(field(raw, "compile_seconds"), "compile_seconds");
+    d.kernel_seconds = finite_nonneg_double(field(raw, "kernel_seconds"), "kernel_seconds");
+    d.decoder_seconds = finite_nonneg_double(field(raw, "decoder_seconds"), "decoder_seconds");
+    d.support_updates = natural(field(raw, "support_updates"));
+    d.support_geometry_updates = natural(field(raw, "support_geometry_updates"));
+    d.support_geometry_reuses = natural(field(raw, "support_geometry_reuses"));
+    d.support_term_visits = natural(field(raw, "support_term_visits"));
+    d.support_tensor_expansions = natural(field(raw, "support_tensor_expansions"));
+    d.support_seconds = finite_nonneg_double(field(raw, "support_seconds"), "support_seconds");
+    d.completed_history_reuses = natural(field(raw, "completed_history_reuses"));
+    d.target_frame_reuses = natural(field(raw, "target_frame_reuses"));
+    d.reference_network_preparations = natural(field(raw, "reference_network_preparations"));
+    d.reference_network_resource_constructions = natural(field(raw, "reference_network_resource_constructions"));
+    d.reference_network_coordinate_constructions = natural(field(raw, "reference_network_coordinate_constructions"));
+    auto* evals = field(raw, "reference_network_evaluations");
+    if(!PyDict_Check(evals)) throw std::invalid_argument("reference_network_evaluations must be a dictionary");
+    PyObject *key = nullptr, *value = nullptr;
+    Py_ssize_t pos = 0;
+    while(PyDict_Next(evals, &pos, &key, &value))
+        d.reference_network_evaluations[file_text(key)] = natural(value);
+    return d;
+}
+PyObject* file_execution_counters(PyObject*, PyObject* cap) {
     try {
-        auto batch = std::make_unique<FileBatch>();
+        auto* owner = execution_handle(cap);
+        if(!owner) return nullptr;
+        CompiledExperiment::ExclusiveUse use(*owner->run);
+        return output_run_counters(owner->run->context.snapshot());
+    } catch(...) { return execution_error(); }
+}
+PyObject* include_file_execution_counters(PyObject*, PyObject* args) {
+    try {
+        PyObject *cap, *raw;
+        if(!PyArg_ParseTuple(args, "OO", &cap, &raw)) return nullptr;
+        auto* owner = execution_handle(cap);
+        if(!owner) return nullptr;
+        auto delta = read_run_counters(raw);
+        CompiledExperiment::ExclusiveUse use(*owner->run);
+        owner->run->context.include(delta);
+        Py_RETURN_NONE;
+    } catch(...) { return execution_error(); }
+}
+PyObject* make_file_batch(PyObject*, PyObject* args) {
+    try {
+        int use_qr = 0;
+        if(!PyArg_ParseTuple(args, "|p", &use_qr)) return nullptr;
+        auto batch = std::make_unique<FileBatch>(use_qr != 0);
         return PyCapsule_New(batch.release(), "magic-file-batch-v1", file_batch_destructor);
+    } catch(...) { return execution_error(); }
+}
+PyObject* advance_file_batch_indexed(PyObject*, PyObject* args) {
+    try {
+        PyObject *cap, *raw_batch, *raw_seed, *raw_offset, *raw_count;
+        if(!PyArg_ParseTuple(args, "OOOOO", &cap, &raw_batch, &raw_seed, &raw_offset, &raw_count)) return nullptr;
+        auto* owner = execution_handle(cap);
+        auto* batch = file_batch_handle(raw_batch);
+        if(!owner || !batch) return nullptr;
+        auto seed = uint64_exact(raw_seed, "seed");
+        auto offset = uint64_exact(raw_offset, "offset");
+        auto count = natural(raw_count);
+        if(count && offset > std::numeric_limits<uint64_t>::max() - uint64_t(count - 1))
+            throw std::invalid_argument("draw index overflows uint64");
+        auto hooks = execution_hooks_indexed(*owner);
+        CompiledExperiment::ExclusiveUse use(*owner->run);
+        native_work([&]() {
+            SignalCheck signals;
+            for(size_t j = 0; j < count; j++) {
+                // A decoder may run before the first query. Do not start another
+                // draw once this worker's reservation or time has run out.
+                owner->run->context.check(owner->run->limits);
+                batch->add(owner->run->sample_indexed(seed, offset + uint64_t(j), hooks));
+                signals();
+            }
+            return 0;
+        });
+        return PyLong_FromSize_t(batch->count());
+    } catch(...) { return execution_error(); }
+}
+PyObject* export_file_batch(PyObject*, PyObject* args) {
+    try {
+        PyObject* cap;
+        int include_records = 1;
+        if(!PyArg_ParseTuple(args, "O|p", &cap, &include_records)) return nullptr;
+        auto* batch = file_batch_handle(cap);
+        if(!batch) return nullptr;
+        auto encoded = batch->serialize(include_records != 0);
+        return PyBytes_FromStringAndSize(encoded.data(), Py_ssize_t(encoded.size()));
+    } catch(...) { return execution_error(); }
+}
+PyObject* merge_file_batch(PyObject*, PyObject* args) {
+    try {
+        PyObject *raw_batch, *raw_bytes;
+        if(!PyArg_ParseTuple(args, "OO", &raw_batch, &raw_bytes)) return nullptr;
+        auto* batch = file_batch_handle(raw_batch);
+        if(!batch) return nullptr;
+        if(!PyBytes_Check(raw_bytes)) throw std::invalid_argument("serialized file batch must be bytes");
+        char* buffer = nullptr;
+        Py_ssize_t length = 0;
+        if(PyBytes_AsStringAndSize(raw_bytes, &buffer, &length) < 0) return nullptr;
+        batch->merge(FileBatch::deserialize(buffer, size_t(length)));
+        return PyLong_FromSize_t(batch->count());
     } catch(...) { return execution_error(); }
 }
 PyObject* advance_file_batch(PyObject*, PyObject* args) {
@@ -462,11 +627,19 @@ PyObject* advance_file_batch(PyObject*, PyObject* args) {
         return PyLong_FromSize_t(batch->count());
     } catch(...) { return execution_error(); }
 }
-PyObject* file_batch_efficiency(PyObject*, PyObject* cap) {
+PyObject* file_batch_efficiency(PyObject*, PyObject* args) {
     try {
+        PyObject* cap;
+        const char* prefix = nullptr;
+        Py_ssize_t length = 0;
+        if(!PyArg_ParseTuple(args, "O|y#", &cap, &prefix, &length)) return nullptr;
         auto* batch = file_batch_handle(cap);
         if(!batch) return nullptr;
-        return output_efficiency_summary(batch->efficiency);
+        // A progress checkpoint includes only a prefix of the next logical
+        // chunk. Never change the order of the final statistical reduction.
+        auto efficiency = batch->efficiency;
+        if(prefix) efficiency.merge(FileBatch::deserialize(prefix, size_t(length)).efficiency);
+        return output_efficiency_summary(efficiency);
     } catch(...) { return execution_error(); }
 }
 PyObject* file_batch_summary(PyObject*, PyObject* cap) {
