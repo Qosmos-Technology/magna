@@ -182,7 +182,7 @@ python scripts/run_task.py examples/bh2-T --shots 256 --seed 7 --output bh2.json
 This runs 14-to-2 Bravyi–Haah magic-state distillation with error probability 0.001 on the resource states and reports the
 joint infidelity of the two accepted outputs against two ideal T states.
 `run.json` in the directory records the shot count, seed and resource budgets; the command-line
-flags override shots, seed and the history sampler.
+flags override shots, seed and the history sampler, and `--workers N` uses several CPU cores.
 Copy a task directory together with `scripts/run_task.py` next to an installed simulator to run it anywhere.
 The [examples](examples.md) describe the packaged protocols.
 

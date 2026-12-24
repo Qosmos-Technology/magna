@@ -122,7 +122,9 @@ instead of becoming `null`.
 The CUDA sampler uses its own random number generator, Philox4x32-10, indexed by the draw number.
 The same seed and offset give the same faults whatever the batch size;
 estimates can still differ in the last digits, because batches are summed in a different order.
-CPU and GPU runs with the same seed draw different faults.
+A CPU run with one worker draws different faults from a GPU run with the same seed.
+A [parallel CPU run](sampling.md#parallel-sampling) draws the same faults as a GPU run with the same seed and offset,
+so use different seeds when you combine CPU and GPU results.
 
 ## Multiple GPUs on one host
 

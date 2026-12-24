@@ -28,14 +28,13 @@ Add `"max_seconds": 600`, for example, to bound the wall-clock time of a run.
 
 Integer limits must be nonnegative (`max_plans` and `max_queries` at least one);
 `max_seconds` is a positive number. Unknown option names are rejected.
-CPU workers share one `max_queries` budget. The scheduler reserves queries before assigning work
-and returns unused reservations when a draw skips output queries. A tight budget can reduce parallelism.
-The `max_seconds` budget includes worker startup. Workers check it between queries and return completed
-draws in order. The parent allows up to one additional second for pending replies before terminating
-unresponsive workers. Only the contiguous prefix received before termination enters `partial_statistics`.
-The separate `ParallelSampler(timeout=...)` deadline raises `TimeoutError` and closes the pool.
+A running query is not interrupted, so a run can overshoot `max_seconds` by one query.
 `max_queries` and `max_seconds` count from the start of each `run` call; when `run` also compiles,
 the count includes that preparation.
+
+In a [parallel run](sampling.md#parallel-sampling), `max_queries` counts the evaluations of all workers together
+and `max_seconds` includes starting them. A worker that is still busy one second after `max_seconds`
+is stopped, and the draws it has not yet returned are not counted.
 
 ## Reading the resource report
 
@@ -62,6 +61,7 @@ so the resource report does not change from draw to draw.
 | Budget exceeded during preparation | `compile_circuit` raises [`ResourceLimit`](api.md#errors), naming the option, its value and the amount needed; `run` returns `status: "failed"` with a `preparation` failure entry, `completed` 0, `failed` 0 and `not_attempted` equal to the shot count |
 | Budget or time exceeded during sampling | The run stops; completed draws are kept as `partial_statistics`, the main `estimates` are `null`, and `failures` records the shot and reason |
 | Decoder failure during a draw (wrong number of outputs, a non-bit value, an exception) | The run stops with `status: "failed"` and keeps the completed draws as `partial_statistics`; the CLI exits with status 1 |
+| A worker process crashes in a [parallel run](sampling.md#limits-and-failures), or a `ParallelSampler` run exceeds its `timeout` | `RuntimeError` or `TimeoutError`, without a result; the CLI exits with status 1 |
 | Invalid circuit, task or configuration, including a decoder name without a binding or a binding that cannot be imported | An exception before any work (`CircuitSyntaxError` or `ValueError`); the CLI exits with status 2 |
 
 The simulator never falls back to an approximation when a limit is hit.

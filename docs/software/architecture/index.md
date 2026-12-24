@@ -44,6 +44,7 @@ between draws: Pauli faults and decoder decisions change the assignment to a pre
 
 Only the user interface is Python. The package `magna` provides the file functions
 (`load_circuit`, `compile_circuit`, `run`, `enumerate_errors`, `compare_samplers`),
+the worker processes of [parallel runs](../sampling.md#parallel-sampling),
 result serialisation and the registry that connects your decoder functions;
 `magna.operations` provides the operation-level classes.
 Everything algorithmic is in the C++ extension:

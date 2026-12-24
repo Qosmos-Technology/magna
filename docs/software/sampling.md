@@ -5,6 +5,7 @@ measurement bits those decoders read. Two independent choices control these draw
 the *noise proposal* (physical or importance) and the *history sampler*
 (`affine_support` or `exact_marginal`). Everything else in a draw is exact.
 
+To use several CPU cores, see [parallel sampling](#parallel-sampling).
 The experimental [CUDA sampler](cuda.md) runs physical and importance sampling of supported tasks on an NVIDIA GPU.
 
 ## Physical sampling
@@ -146,51 +147,95 @@ A failed pilot reports `status: "failed"`; an inconclusive one `status: "inconcl
 
 ## Parallel sampling
 
-Set `workers` to a positive integer to sample across multiple CPU worker processes (default 1):
-
-```python
-from magna import compile_circuit, ParallelSampler, run
-
-if __name__ == "__main__":
-    parallel_result = run("physical.magna", task="task.json", shots=1000, seed=7, workers=2)
-
-    compiled = compile_circuit("physical.magna", task="task.json")
-    with ParallelSampler(compiled, workers=2) as sampler:
-        reused_result = sampler.run(shots=1000, seed=7)
-        next_result = sampler.run(shots=1000, seed=7, offset=1000)
-```
+`run` uses one CPU core by default. Set `workers` to divide its draws among several worker processes:
 
 ```sh
-magna run physical.magna --task task.json --shots 10000 --seed 7 --workers 4
-python scripts/run_task.py examples/bh2-T --shots 10000 --workers 4 --output result.json
+magna run physical.magna --task task.json --shots 1000000 --seed 7 --workers 4
 ```
 
-In scripts, put both `run(..., workers=2)` and `ParallelSampler` calls inside
-`if __name__ == "__main__":` so spawned processes can import the script safely.
-`ParallelSampler` reuses worker processes and their compiled task across calls.
-Only one thread can use a compiled circuit at a time. While a run waits for workers
-or merges results, a second thread trying to sample that circuit gets a `RuntimeError`.
-Compile a separate circuit per thread for concurrent runs.
-Each worker runs in its own Python process and keeps its own decoder instances and module-level caches.
-For reproducible draws, decoder outputs must be independent of worker assignment and previous draws.
-Decoders passed to parallel workers must be loaded via `load_controllers` or defined at module top level
-so child processes can import them; local closures or lambdas are rejected before workers start.
-For file-backed decoders, both `ControllerRegistry.register` and `load_controllers` record
-the module's path and a hash of its contents. Creating a pool fails if either has changed.
-Workers also check the file when they import the decoder.
-Memory scales roughly with the number of workers, and small runs may be slower than `workers=1`
-due to process startup. Each compiled task can keep up to about 16 MiB of cached frame results per process.
-An interruption, a worker crash or a pool timeout closes the pool and raises an exception.
-For a reported sampling failure, only the completed prefix contributes to partial statistics.
+```python
+from magna import run
+
+if __name__ == "__main__":
+    result = run("physical.magna", task="task.json", shots=1_000_000, seed=7, workers=4)
+```
+
+In a Python script, keep the call under `if __name__ == "__main__":` as shown.
+Each worker imports your script when it starts, and without this line the run fails with a `RuntimeError`.
+
+`workers` applies to `run`. `compare_samplers` and `enumerate_errors` use one core.
+
+### When to use it
+
+Sampling speeds up almost in proportion to the number of workers, but each run first has to start them,
+and every worker prepares the task again. Use workers when sampling takes much longer than that startup;
+a short run is faster with one worker.
+
+On a 16-core Ryzen 9 9950X3D2, four example tasks took the following times with physical sampling
+(sampling: median of five runs; startup: one run):
+
+| Task | Draws | Sampling, 1 worker (s) | Sampling, 8 workers (s) | Speed-up | Startup, 8 workers (s) |
+|---|---:|---:|---:|---:|---:|
+| `bh2-T` | 1,048,576 | 1.77 | 0.210 | 8.4x | 0.57 |
+| `color3` | 1,048,576 | 1.88 | 0.237 | 7.9x | 0.63 |
+| `bh20-T` | 1,048,576 | 1.93 | 0.249 | 7.8x | 0.63 |
+| `logical-distillation` | 2,048 | 2.28 | 0.327 | 7.0x | 5.70 |
+
+Use at most one worker per CPU core. Each worker keeps its own copy of the prepared task and the decoder,
+so memory grows with the number of workers: `logical-distillation` used 101 MiB with one worker and 719 MiB with eight.
+
+### Repeated runs
+
+`ParallelSampler` starts the workers once and keeps them for further runs of the same compiled circuit:
+
+```python
+from magna import ParallelSampler, compile_circuit
+
+if __name__ == "__main__":
+    compiled = compile_circuit("physical.magna", task="task.json")
+    with ParallelSampler(compiled, workers=4) as sampler:
+        first = sampler.run(shots=1_000_000, seed=7)
+        second = sampler.run(shots=1_000_000, seed=7, offset=1_000_000)
+```
+
+Draws are numbered from `offset`, so the second run continues the first with the next million draws.
+Each result covers only the draws of its own run.
+Leaving the `with` block, or calling `close()`, stops the workers.
+After changing the circuit, task, sampling or options, compile again and create a new sampler.
+
+### Decoders in parallel runs
+
+Each worker imports your decoder and calls its own copy, so the decoder does not have to support concurrent calls.
+It must follow the usual [rules](controllers.md#write-a-decoder): its output depends only on its inputs and
+configuration, never on earlier draws. The workers must also be able to import it:
+
+- Define the function at the top level of a module or of your script, or load it with `load_controllers`.
+  A lambda or a function defined inside another function raises `ValueError`.
+- In a notebook or an interactive session, put the decoder in a `.py` file and import it.
+  Workers cannot import a function defined in the session itself.
+- After editing a decoder file, restart Python before the next run, so that every process uses the new version.
+
+### Limits and failures
+
+The [run limits](options.md) `max_queries` and `max_seconds` apply to the run as a whole, not to each worker.
+When a limit is reached or a draw fails, the result has `status: "failed"`, and `partial_statistics` covers
+the draws before that point, as with one worker.
+To continue after a limit, run a `ParallelSampler` with the same seed and set `offset` to the previous offset plus `completed`.
+
+If a worker process crashes, `run` raises `RuntimeError` and returns no result.
+`ParallelSampler(compiled, workers=4, timeout=600)` also stops any run that takes longer than 600 seconds, including startup,
+and raises `TimeoutError`; set `max_seconds` instead to keep the completed draws.
+After either error, or after you interrupt a run, the sampler is closed; create a new one to try again.
 
 ## Seeds and reproducibility
 
-The default `workers=1` preserves the serial random stream. For completed parallel runs with
-deterministic decoders, the same package version, environment and seed reproduce estimates,
-standard errors, weights, efficiency diagnostics and records across worker counts greater than one
-and across `progress_every` settings. Results with one worker need not match parallel results.
-`ParallelSampler` uses the indexed stream even with one worker. Draw `j` uses index `offset + j`
-starting at `j = 0`. To continue a sequence, keep the seed and advance the offset by the number of
-completed draws. Each call reports its starting offset and computes statistics for that call alone.
+The same package version and seed reproduce faults, histories and decoder calls exactly.
 Changing the version can change the seeded stream even when the physical distribution is unchanged,
 so compare versions through estimates and uncertainties, not individual draws.
+
+Parallel runs with the same seed give identical estimates and standard errors for any number of workers from two up.
+`run` with one worker draws a different random sequence, so its estimates agree with those of a parallel run
+only within their statistical uncertainty. `ParallelSampler` always uses the parallel sequence, even with `workers=1`.
+
+Parallel runs and the [CUDA sampler](cuda.md#random-numbers) draw the same faults for the same seed and draw number.
+Use different seeds when you combine CPU and GPU results.
